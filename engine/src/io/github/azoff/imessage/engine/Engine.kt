@@ -672,7 +672,9 @@ class Engine(private val cfg: Config) {
 
     suspend fun devices(refresh: Boolean): JSONObject {
         val list = if (refresh) refreshDevices(live(), phoneClient()) else getDevices(phoneClient())
-        return JSONObject().put("devices", JSONArray(list.map(::deviceJson)))
+        // AirTags and other items (their keys come from iCloud Keychain, so none until it's joined).
+        val items = runCatching { getBeaconItems(live()) }.onFailure { log("Find My items: ${it.message}") }.getOrDefault(emptyList())
+        return JSONObject().put("devices", JSONArray(list.map(::deviceJson) + items.map(::beaconJson)))
     }
 
     suspend fun friends(refresh: Boolean): JSONObject {
@@ -694,26 +696,115 @@ fun utiFor(mime: String): String = when {
     else -> "public.data"
 }
 
-/** BlueBubbles' findmy device shape (the fields its map view reads). */
+/** BlueBubbles' findmy device shape (database/global/findmy_device.dart). */
 fun deviceJson(d: FmDevice): JSONObject = JSONObject()
     .put("id", d.id)
-    .put("name", d.name ?: JSONObject.NULL)
-    .put("deviceModel", d.deviceModel ?: JSONObject.NULL)
-    .put("deviceDisplayName", d.deviceDisplayName ?: JSONObject.NULL)
-    .put("batteryLevel", d.batteryLevel ?: JSONObject.NULL)
-    .put("batteryStatus", d.batteryStatus ?: JSONObject.NULL)
-    .put("lowPowerMode", d.lowPowerMode ?: JSONObject.NULL)
+    .put("name", d.name)
+    .put("deviceModel", d.deviceModel)
+    .put("rawDeviceModel", d.rawDeviceModel)
+    .put("modelDisplayName", d.modelDisplayName)
+    .put("deviceDisplayName", d.deviceDisplayName)
+    .put("deviceClass", d.deviceClass)
+    .put("deviceColor", d.deviceColor)
+    .put("deviceStatus", d.deviceStatus)
+    .put("batteryLevel", d.batteryLevel)
+    .put("batteryStatus", d.batteryStatus)
+    .put("lowPowerMode", d.lowPowerMode)
+    .put("passcodeLength", d.passcodeLength)
+    .put("locationEnabled", d.locationEnabled)
+    .put("locationCapable", d.locationCapable)
+    .put("lostModeCapable", d.lostModeCapable)
+    .put("lostModeEnabled", d.lostModeEnabled)
+    .put("activationLocked", d.activationLocked)
+    .put("isConsideredAccessory", d.isConsideredAccessory ?: false)
+    .put("isMac", d.isMac)
+    .put("thisDevice", d.thisDevice)
+    .put("deviceWithYou", d.deviceWithYou)
+    .put("fmlyShare", d.fmlyShare)
+    .put("baUUID", d.baUuid)
+    .put("deviceDiscoveryId", d.deviceDiscoveryId)
+    .put("features", JSONObject(d.features))
     .put("location", d.location?.let(::locationJson) ?: JSONObject.NULL)
+    .put("address", d.location?.address?.let(::addressJson) ?: JSONObject.NULL)
 
-fun friendJson(f: FmFriend): JSONObject = JSONObject()
-    .put("id", f.id)
-    .put("handle", f.invitationAcceptedHandles.firstOrNull() ?: f.invitationFromHandles.firstOrNull() ?: JSONObject.NULL)
-    .put("location", f.lastLocation?.let(::locationJson) ?: JSONObject.NULL)
+/**
+ * An AirTag or other Find My accessory, as the app's Items tab reads it: a device with
+ * isConsideredAccessory. Items shared with this account are marked as family-shared.
+ */
+fun beaconJson(b: FmBeacon): JSONObject {
+    val share = b.shared
+    val naming = b.naming
+    val report = b.lastReport
+    val name = listOf(naming.emoji, naming.name).filter { it.isNotBlank() }.joinToString(" ").ifBlank { b.model }
+    return JSONObject()
+        .put("id", b.id)
+        .put("name", name)
+        .put("deviceModel", b.model)
+        .put("deviceDisplayName", b.model)
+        .put("modelDisplayName", b.model)
+        .put("batteryLevel", b.batteryLevel?.let { it / 100.0 })
+        .put("isConsideredAccessory", true)
+        .put("fmlyShare", share != null)
+        .put("location", report?.let {
+            JSONObject().put("latitude", it.latitude.toDouble()).put("longitude", it.longitude.toDouble())
+                .put("horizontalAccuracy", it.horizontalAccuracy.toInt()).put("timeStamp", reportTimeMs(it.timestamp))
+                .put("positionType", "crowdsourced")
+        } ?: JSONObject.NULL)
+}
+
+/** Report times come as Unix ms, Unix seconds or Apple seconds (since 2001), depending on the source. */
+fun reportTimeMs(t: Long): Long = when {
+    t > 1_000_000_000_000L -> t
+    t > 1_200_000_000L -> t * 1000
+    t > 0 -> (t + 978_307_200L) * 1000
+    else -> 0
+}
+
+/** BlueBubbles' findmy friend shape (database/global/findmy_friend.dart). It names a friend by the
+ *  handle's contact when it has a chat with them, otherwise by title, so title is the address. */
+fun friendJson(f: FmFriend): JSONObject {
+    val handle = (f.invitationAcceptedHandles + f.invitationFromHandles).firstOrNull()?.let(::plain)
+    val l = f.lastLocation
+    val a = l?.address
+    return JSONObject()
+        .put("id", f.id)
+        .put("handle", handle ?: JSONObject.NULL)
+        .put("title", handle ?: JSONObject.NULL)
+        .put("subtitle", a?.let(::shortAddress) ?: JSONObject.NULL)
+        .put("coordinates", l?.let { JSONArray().put(it.latitude).put(it.longitude) } ?: JSONObject.NULL)
+        .put("long_address", a?.formattedAddressLines?.joinToString(", ") ?: JSONObject.NULL)
+        .put("short_address", a?.let(::shortAddress) ?: JSONObject.NULL)
+        .put("last_updated", l?.timestamp ?: 0)
+        .put("status", if (f.shallowOrLiveSecureLocationsCapable) "shallow" else "legacy")
+        .put("is_locating_in_progress", f.locateInProgress)
+        .put("location", l?.let(::locationJson) ?: JSONObject.NULL)
+}
+
+fun shortAddress(a: FmAddress): String? =
+    listOfNotNull(a.locality, a.stateCode ?: a.administrativeArea).joinToString(", ").ifBlank { null }
+
+fun addressJson(a: FmAddress): JSONObject = JSONObject()
+    .put("streetAddress", a.streetAddress)
+    .put("streetName", a.streetName)
+    .put("locality", a.locality)
+    .put("administrativeArea", a.administrativeArea)
+    .put("stateCode", a.stateCode)
+    .put("country", a.country)
+    .put("countryCode", a.countryCode)
+    .put("formattedAddressLines", JSONArray(a.formattedAddressLines ?: emptyList<String>()))
+    .put("mapItemFullAddress", a.formattedAddressLines?.joinToString(", "))
 
 fun locationJson(l: FmLocation): JSONObject = JSONObject()
     .put("latitude", l.latitude)
     .put("longitude", l.longitude)
+    .put("altitude", l.altitude)
+    .put("floorLevel", l.floorLevel)
     .put("horizontalAccuracy", l.horizontalAccuracy)
+    .put("verticalAccuracy", l.verticalAccuracy)
+    .put("positionType", l.positionType)
+    .put("isOld", l.isOld)
+    .put("isInaccurate", l.isInaccurate)
+    .put("locationFinished", l.locationFinished)
     .put("timeStamp", l.timestamp)
 
 // ── HTTP ─────────────────────────────────────────────────────────────────────
