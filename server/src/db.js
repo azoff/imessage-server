@@ -107,6 +107,8 @@ export function openDb(path) {
   // Columns added after 0.1.0.
   const cols = new Set(db.prepare("PRAGMA table_info(attachment)").all().map((c) => c.name));
   if (!cols.has("ck_record")) db.exec("ALTER TABLE attachment ADD COLUMN ck_record TEXT");
+  // Names belong to groups; a one-to-one chat that picked one up (0.3.x import) loses it.
+  db.exec("UPDATE chat SET display_name = NULL WHERE style = 45 AND display_name IS NOT NULL");
   const mcols = new Set(db.prepare("PRAGMA table_info(message)").all().map((c) => c.name));
   if (!mcols.has("imported")) {
     db.exec("ALTER TABLE message ADD COLUMN imported INTEGER NOT NULL DEFAULT 0");

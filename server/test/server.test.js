@@ -331,6 +331,30 @@ test("history: a group stays a group, even with one other member, and a group id
   assert.equal(normalizeAddress("tel:(555) 555-0123"), "+15555550123");
 });
 
+test("history: a group with no other known member isn't the self-chat; renames never name a one-to-one chat", async () => {
+  const GID = "11111111-2222-4333-8444-555555555555";
+  await event({ type: "history", messages: [
+    { type: "rename", guid: "REN-1", fromMe: true, sender: `tel:${ME}`, participants: [], groupId: GID, group: true,
+      chatIdentifier: GID, timestamp: Date.now() - 9000, name: "Tracy Bday " },
+    { type: "message", guid: "ORPH-1", fromMe: true, sender: `tel:${ME}`, participants: [], groupId: GID, group: true,
+      chatIdentifier: GID, timestamp: Date.now() - 8000, text: "cake?", attachments: [] },
+    { type: "message", guid: "SELF-OLD", fromMe: true, sender: `mailto:${ME_EMAIL}`, participants: [`mailto:${ME_EMAIL}`],
+      chatIdentifier: ME, timestamp: Date.now() - 7000, text: "note to self", attachments: [] },
+    { type: "rename", guid: "REN-DM", fromMe: false, sender: `tel:${BOB}`, participants: [`tel:${BOB}`],
+      chatIdentifier: BOB, timestamp: Date.now() - 6000, name: "not a group" },
+  ] });
+  const grp = (await (await get(`/api/v1/chat/${encodeURIComponent(`iMessage;+;${GID}`)}`)).json()).data;
+  assert.equal(grp.style, 43);
+  assert.equal(grp.displayName, "Tracy Bday ");
+  const self = (await (await get(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${ME}`)}`)).json()).data;
+  assert.equal(self.displayName, "");
+  const selfMsgs = (await (await get(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${ME}`)}/message?limit=50`)).json()).data;
+  assert.ok(selfMsgs.some((m) => m.guid === "SELF-OLD"), "self history goes to the self-chat its record names");
+  assert.ok(!selfMsgs.some((m) => m.guid === "ORPH-1"), "a group's message never lands in the self-chat");
+  const bob = (await (await get(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}`)).json()).data;
+  assert.equal(bob.displayName, "");
+});
+
 test("history window: imported messages older than pruneBefore go, live ones and newer ones stay", async () => {
   const old = Date.UTC(2020, 0, 1);
   await event({ type: "history", messages: [{ type: "message", guid: "OLD-1", sender: `tel:${CAROL}`, fromMe: false,

@@ -63,14 +63,15 @@ export class Model {
    * keyed by the other address; groups by Apple's group id (sender_guid), or,
    * without one, by a hash of the other participants.
    */
-  resolveChat({ participants = [], groupId = null, groupName = null, sender = null, group = false }) {
+  resolveChat({ participants = [], groupId = null, groupName = null, sender = null, group = false, chatIdentifier = null }) {
     const all = [...new Set(participants.map(normalizeAddress).filter(Boolean))];
     const others = all.filter((a) => !this.isMine(a));
     const mine = all.find((a) => this.isMine(a)) ?? (sender && this.isMine(sender) ? normalizeAddress(sender) : null)
       ?? this.myHandles[0] ?? null;
-    // A known group stays that group even if it has shrunk to one other member.
+    // A known group stays that group even if it has shrunk to one other member. A message marked as a
+    // group's (history) stays in that group even when no other member is known: never the self-chat.
     const known = groupId ? this.q.chatByGroupId.get(groupId) : null;
-    if (known || others.length > 1 || (group && others.length > 0)) {
+    if (known || others.length > 1 || (group && (others.length > 0 || groupId))) {
       const id = groupId || "chat" + createHash("sha256").update(others.sort().join(",")).digest("hex").slice(0, 16);
       let chat = known || this.q.chatByGuid.get(`iMessage;+;${id}`);
       if (!chat) {
@@ -80,8 +81,10 @@ export class Model {
       for (const a of others) this.q.linkHandle.run(chat.rowid, this.handle(a).rowid);
       return { chat };
     }
-    // One-to-one; a chat with only our own handles is the self-chat, keyed by that handle.
-    const other = others[0] ?? mine;
+    // One-to-one; a chat with only our own handles is the self-chat, keyed by that handle (the one
+    // the chat's own identifier names, when it's ours).
+    const hint = chatIdentifier && this.isMine(chatIdentifier) ? normalizeAddress(chatIdentifier) : null;
+    const other = others[0] ?? hint ?? mine;
     if (!other) throw new Error("message with no participants");
     const guid = `iMessage;-;${other}`;
     let chat = this.q.chatByGuid.get(guid);
@@ -121,7 +124,7 @@ export class Model {
       guid: chat.guid,
       chatIdentifier: chat.identifier,
       style: chat.style,
-      displayName: chat.display_name ?? "",
+      displayName: chat.style === STYLE_GROUP ? (chat.display_name ?? "") : "", // names are for groups
       isArchived: !!chat.is_archived,
       isFiltered: false,
       groupId: chat.group_id ?? "",

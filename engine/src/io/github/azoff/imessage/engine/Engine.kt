@@ -680,8 +680,12 @@ class Engine(private val cfg: Config) {
         return JSONObject().put("devices", JSONArray(list.map(::deviceJson) + items.filter(::isAccessory).map(::beaconJson)))
     }
 
+    // The client's cached list carries no locations until a refresh; the app refreshes when it opens the
+    // tab, then polls without one every 30 s, so a plain fetch returns the last refresh.
+    @Volatile private var lastFriends: List<FmFriend>? = null
+
     suspend fun friends(refresh: Boolean): JSONObject {
-        val list = if (refresh) refreshFollowing(live(), friendsClient()) else getFollowing(friendsClient())
+        val list = lastFriends.takeIf { !refresh } ?: refreshFollowing(live(), friendsClient()).also { lastFriends = it }
         return JSONObject().put("friends", JSONArray(list.map(::friendJson)))
     }
 }

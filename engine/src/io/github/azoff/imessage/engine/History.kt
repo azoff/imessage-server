@@ -92,6 +92,14 @@ class History(
     @Volatile private var error: String? = null
     @Volatile private var counts = freshCounts()
     private fun freshCounts() = mutableMapOf("chats" to 0, "attachments" to 0, "messages" to 0, "skipped" to 0, "older" to 0)
+    /** Why records were skipped: event (group photo, location share, ...), sticker (stickers and app updates on
+     *  a message), empty (no text or attachment), tapback (an unsupported one), no-chat, error. */
+    @Volatile private var skips = mutableMapOf<String, Int>()
+    private fun skip(reason: String): JSONObject? {
+        skips[reason] = (skips[reason] ?: 0) + 1
+        counts["skipped"] = counts.getValue("skipped") + 1
+        return null
+    }
 
     private fun saved(): JSONObject = runCatching { JSONObject(stateFile.readText()) }.getOrDefault(JSONObject())
     private fun save(st: JSONObject) {
@@ -109,6 +117,7 @@ class History(
             .put("running", job?.isActive == true)
             .put("phase", if (job?.isActive == true) phase else if (st.optBoolean("complete")) "complete" else phase)
             .put("counts", JSONObject(counts.toMap()))
+            .put("skipped", JSONObject(skips.toMap()))
             .put("days", st.optInt("days", defaultDays))
             .put("lastRun", st.optLong("finishedAt").takeIf { it > 0 } ?: JSONObject.NULL)
             .put("error", error ?: JSONObject.NULL)
@@ -166,6 +175,7 @@ class History(
         require(days == null || days >= 0) { "days is 0 (everything) or more" }
         error = null
         counts = freshCounts()
+        skips = mutableMapOf()
         job = scope.launch {
             try {
                 if (!joined()) error("join iCloud Keychain first")
@@ -210,6 +220,14 @@ class History(
             chatsFile.delete()
             post(JSONObject().put("type", "history").put("resetImported", true))
             st.put("format", 2)
+        }
+        // Format 3: chats without a usable record became the self-chat or were dropped, and a rename could
+        // name a one-to-one chat. Refetch messages (the chat index stands) after the server drops imports.
+        if (st.optInt("format", 1) < 3) {
+            log("history import: re-importing messages (format 3)")
+            st.remove("messageToken")
+            if (st.optInt("format", 1) == 2) post(JSONObject().put("type", "history").put("resetImported", true))
+            st.put("format", 3)
         }
         save(st)
         val chats = loadChats()
@@ -258,8 +276,8 @@ class History(
                     if (cutoff > 0 && appleTimeToMs(m.time) < cutoff) {
                         counts["older"] = counts.getValue("older") + 1
                     } else {
-                        val ev = runCatching { messageEvent(m, chats) }.getOrNull()
-                        if (ev != null) batch.put(ev) else counts["skipped"] = counts.getValue("skipped") + 1
+                        val ev = try { messageEvent(m, chats) } catch (e: Exception) { skip("error") }
+                        if (ev != null) batch.put(ev)
                     }
                 }
             }
@@ -270,7 +288,7 @@ class History(
         save(st.put("complete", true).put("finishedAt", System.currentTimeMillis()))
         phase = "complete"
         log("history import complete: ${counts["chats"]} chat(s), ${counts["messages"]} message(s), " +
-            "${counts["attachments"]} attachment(s), ${counts["skipped"]} skipped, ${counts["older"]} older than $days day(s)")
+            "${counts["attachments"]} attachment(s), ${counts["skipped"]} skipped $skips, ${counts["older"]} older than $days day(s)")
     }
 
     /** Pages one zone from its saved cursor to the end, saving the cursor after each page is delivered. */
@@ -319,11 +337,18 @@ class History(
         // chatId is "<service>;<-|+>;<chat identifier>", the chat record's chatIdentifier.
         val ident = m.chatId.split(";").getOrNull(2)?.ifBlank { null } ?: m.chatId
         val chat = chats[ident] ?: chats[m.chatId]
-        // Without its chat record, only an address can stand in for the chat; a group id can't.
-        val looksLikeAddress = ident.contains("@") || Regex("^\\+?[0-9]{3,15}$").matches(ident)
-        val participants = chat?.optJSONArray("participants")?.takeIf { it.length() > 0 }
-            ?: if (looksLikeAddress) JSONArray().put(ident) else return null
         val fromMe = m.flags and FLAG_FROM_ME != 0L
+        val looksLikeAddress = ident.contains("@") || Regex("^\\+?[0-9]{3,15}$").matches(ident)
+        val members = chat?.optJSONArray("participants")?.takeIf { it.length() > 0 }
+        // A group whose chat record is gone (or lists nobody) is still that group: keyed by its id, with
+        // the members its messages reveal. It never becomes a one-to-one chat or the self-chat.
+        val orphanGroup = members == null && !looksLikeAddress
+        if (orphanGroup && !(UUID_RE.matches(ident) || ident.startsWith("chat"))) return skip("no-chat")
+        val participants = members ?: when {
+            orphanGroup -> if (fromMe || m.sender.isBlank()) JSONArray() else JSONArray().put(m.sender)
+            else -> JSONArray().put(ident)
+        }
+        val groupId = chat?.optString("groupId")?.ifBlank { null } ?: if (orphanGroup) ident else null
         val ts = appleTimeToMs(m.time)
         val base = JSONObject()
             .put("guid", m.guid)
@@ -331,9 +356,10 @@ class History(
             .put("sender", if (fromMe) (chat?.optString("me")?.ifBlank { null } ?: m.destinationCallerId) else m.sender)
             .put("fromMe", fromMe)
             .put("participants", participants)
-            .put("groupId", chat?.opt("groupId") ?: JSONObject.NULL)
+            .put("groupId", groupId ?: JSONObject.NULL)
             .put("groupName", chat?.opt("name") ?: JSONObject.NULL)
-            .put("group", chat?.optBoolean("group") ?: false)
+            .put("group", orphanGroup || chat?.optBoolean("group") == true)
+            .put("chatIdentifier", ident) // the self-chat is keyed by the handle its record names
             .put("timestamp", ts)
         return when (val body = m.message) {
             is CloudMessageBody.Message -> {
@@ -343,25 +369,25 @@ class History(
                 val assocType = p.associatedMessageType?.toInt() ?: 0
                 val assoc = p.associatedMessageGuid
                 if (assoc != null && assocType in 2000..3999) {
-                    val name = tapbackName(assocType) ?: return null
+                    val name = tapbackName(assocType) ?: return skip("tapback")
                     val (target, part) = associatedTarget(assoc)
                     return base.put("type", "react").put("target", target).put("targetPart", part)
-                        .put("reaction", if (name == "emoji") body.proto4?.associatedMessageEmoji ?: return null else name)
+                        .put("reaction", if (name == "emoji") body.proto4?.associatedMessageEmoji ?: return skip("tapback") else name)
                         .put("enable", assocType < 3000)
                 }
-                if (assoc != null && assocType != 0) return null // stickers and app updates on another message
+                if (assoc != null && assocType != 0) return skip("sticker") // stickers and app updates on another message
                 val rich = p.attributedBody?.let { runCatching { decodeAttributedBody(it) }.getOrNull() }
                 val text = (p.text ?: rich?.text ?: "").replace("￼", "").trim()
                 val atts = JSONArray()
                 rich?.runs?.mapNotNull { it.attachmentGuid }?.distinct()?.forEach { atts.put(JSONObject().put("guid", it)) }
-                if (text.isEmpty() && atts.length() == 0 && p.subject.isNullOrEmpty()) return null
+                if (text.isEmpty() && atts.length() == 0 && p.subject.isNullOrEmpty()) return skip("empty")
                 val reply = body.proto2?.reply?.let { r -> UUID_RE.findAll(r).lastOrNull()?.value }
                 base.put("type", "message").put("text", text).put("subject", p.subject ?: JSONObject.NULL)
                     .put("effect", p.effect ?: JSONObject.NULL).put("replyGuid", reply ?: JSONObject.NULL)
                     .put("attachments", atts)
             }
             is CloudMessageBody.TitleChange -> base.put("type", "rename").put("name", body.proto.groupTitle ?: "")
-            else -> null
+            else -> skip("event")
         }
     }
 

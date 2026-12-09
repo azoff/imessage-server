@@ -11,7 +11,7 @@
 //     pick them up on their next sync (date_updated).
 import fs from "node:fs";
 import path from "node:path";
-import { normalizeAddress } from "./model.js";
+import { normalizeAddress, STYLE_GROUP } from "./model.js";
 
 const TAPBACKS = new Set(["love", "like", "dislike", "laugh", "emphasize", "question"]);
 
@@ -22,6 +22,7 @@ export class Ingest {
     this.io = io;
     this.attachmentsDir = attachmentsDir;
     this.onState = onState;
+    this.lastRenameAt = new Map(); // chat rowid -> newest imported rename's time, this process
     this.q = {
       insMsg: db.prepare(`INSERT INTO message
         (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
@@ -140,9 +141,14 @@ export class Ingest {
       else if (m.type === "react") extra = { ...dates, ...this.reactFields(m) };
       else if (m.type === "rename") extra = { ...dates, text: null, itemType: 2, groupTitle: m.name || null };
       else continue;
+      if (m.type === "rename" && this.model.resolveChat(m).chat.style !== STYLE_GROUP) continue; // only groups have names
       const { chat, inserted } = this.insertMessage(m, extra);
       this.q.setChatReadUpTo.run(m.timestamp || 0, chat.rowid);
-      if (m.type === "rename" && m.name && !chat.display_name) this.q.setChatName.run(m.name, chat.rowid);
+      // The newest rename names the group (pages come in no particular order).
+      if (m.type === "rename" && m.name && inserted && m.timestamp >= (this.lastRenameAt.get(chat.rowid) ?? 0)) {
+        this.lastRenameAt.set(chat.rowid, m.timestamp);
+        this.q.setChatName.run(m.name, chat.rowid);
+      }
       if (!inserted || m.type !== "message") continue;
       const row = this.model.q.msgByGuid.get(m.guid);
       for (const { guid } of m.attachments ?? []) {
@@ -209,6 +215,7 @@ export class Ingest {
 
   rename(ev) {
     const { chat } = this.model.resolveChat(ev);
+    if (chat.style !== STYLE_GROUP) return; // only groups have names
     this.q.setChatName.run(ev.name || null, chat.rowid);
     const { inserted } = this.insertMessage(ev, { text: null, itemType: 2, groupTitle: ev.name || null });
     if (inserted) {
