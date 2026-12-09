@@ -95,6 +95,9 @@ class History(
     /** Why records were skipped: event (group photo, location share, ...), sticker (stickers and app updates on
      *  a message), empty (no text or attachment), tapback (an unsupported one), no-chat, error. */
     @Volatile private var skips = mutableMapOf<String, Int>()
+    /** The shapes of chat ids no record matched (digits as 9, letters as a: no addresses), for diagnosis. */
+    @Volatile private var unmatched = mutableMapOf<String, Int>()
+    private fun shape(s: String) = s.replace(Regex("[0-9]"), "9").replace(Regex("[a-z]"), "a").replace(Regex("[A-Z]"), "A").take(48)
     private fun skip(reason: String): JSONObject? {
         skips[reason] = (skips[reason] ?: 0) + 1
         counts["skipped"] = counts.getValue("skipped") + 1
@@ -118,6 +121,7 @@ class History(
             .put("phase", if (job?.isActive == true) phase else if (st.optBoolean("complete")) "complete" else phase)
             .put("counts", JSONObject(counts.toMap()))
             .put("skipped", JSONObject(skips.toMap()))
+            .put("unmatchedChatIds", JSONObject(unmatched.entries.sortedByDescending { it.value }.take(15).associate { it.key to it.value }))
             .put("days", st.optInt("days", defaultDays))
             .put("lastRun", st.optLong("finishedAt").takeIf { it > 0 } ?: JSONObject.NULL)
             .put("error", error ?: JSONObject.NULL)
@@ -176,6 +180,7 @@ class History(
         error = null
         counts = freshCounts()
         skips = mutableMapOf()
+        unmatched = mutableMapOf()
         job = scope.launch {
             try {
                 if (!joined()) error("join iCloud Keychain first")
@@ -228,6 +233,13 @@ class History(
             st.remove("messageToken")
             if (st.optInt("format", 1) == 2) post(JSONObject().put("type", "history").put("resetImported", true))
             st.put("format", 3)
+        }
+        // Format 4: messages whose chat id matches no record now fall back to their own group id. Only
+        // previously skipped messages change, and inserts are idempotent, so nothing is dropped first.
+        if (st.optInt("format", 1) < 4) {
+            log("history import: re-reading messages for ones without a chat record (format 4)")
+            st.remove("messageToken")
+            st.put("format", 4)
         }
         save(st)
         val chats = loadChats()
@@ -335,7 +347,10 @@ class History(
     /** One CloudKit message as the event the live path would have produced, or null to skip it. */
     private fun messageEvent(m: CloudMessage, chats: Map<String, JSONObject>): JSONObject? {
         // chatId is "<service>;<-|+>;<chat identifier>", the chat record's chatIdentifier.
-        val ident = m.chatId.split(";").getOrNull(2)?.ifBlank { null } ?: m.chatId
+        val ident0 = m.chatId.split(";").getOrNull(2)?.ifBlank { null } ?: m.chatId
+        // A message also names its group in proto4; use it when the chat id matches no record.
+        val ownGroup = (m.message as? CloudMessageBody.Message)?.proto4?.groupId?.ifBlank { null }
+        val ident = if (chats[ident0] == null && chats[m.chatId] == null && ownGroup != null) ownGroup else ident0
         val chat = chats[ident] ?: chats[m.chatId]
         val fromMe = m.flags and FLAG_FROM_ME != 0L
         val looksLikeAddress = ident.contains("@") || Regex("^\\+?[0-9]{3,15}$").matches(ident)
@@ -343,7 +358,11 @@ class History(
         // A group whose chat record is gone (or lists nobody) is still that group: keyed by its id, with
         // the members its messages reveal. It never becomes a one-to-one chat or the self-chat.
         val orphanGroup = members == null && !looksLikeAddress
-        if (orphanGroup && !(UUID_RE.matches(ident) || ident.startsWith("chat"))) return skip("no-chat")
+        if (orphanGroup && !(UUID_RE.matches(ident) || ident.startsWith("chat"))) {
+            val key = "${shape(m.chatId)}${if (ownGroup != null) " +group" else ""}"
+            unmatched[key] = (unmatched[key] ?: 0) + 1
+            return skip("no-chat")
+        }
         val participants = members ?: when {
             orphanGroup -> if (fromMe || m.sender.isBlank()) JSONArray() else JSONArray().put(m.sender)
             else -> JSONArray().put(ident)
