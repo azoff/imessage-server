@@ -1,0 +1,274 @@
+// End to end: the real server process against a fake engine, driven over
+// HTTP and socket.io the way the BlueBubbles client drives it.
+import { test, before, after } from "node:test";
+import assert from "node:assert/strict";
+import http from "node:http";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { io as connect } from "socket.io-client";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const PW = "test-password-0123456789abcdef";
+const TOKEN = "engine-token-0123456789abcdef";
+const ME = "+15555550100";
+const ME_EMAIL = "me@example.com";
+const BOB = "+15555550123";
+const CAROL = "carol@example.com";
+const PORT = 21234;
+const INTERNAL = 21235;
+const ENGINE = 21236;
+const base = `http://127.0.0.1:${PORT}`;
+
+let proc;
+let fake;
+let tmp;
+const engineCalls = [];
+let sendCount = 0;
+
+function fakeEngine() {
+  return http.createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => (body += c));
+    req.on("end", () => {
+      const json = body ? JSON.parse(body) : {};
+      if (req.headers["x-engine-token"] !== TOKEN) { res.writeHead(401); return res.end("{}"); }
+      engineCalls.push({ path: req.url, body: json });
+      const reply = (obj, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(obj)); };
+      switch (req.url) {
+        case "/status": return reply({ state: "ready", handles: [`tel:${ME}`, `mailto:${ME_EMAIL}`] });
+        case "/send": return reply({ guid: `SENT-${++sendCount}`, timestamp: Date.now() });
+        case "/react": return reply({ guid: `REACT-${++sendCount}` });
+        case "/facetime/answer": return reply({ link: "https://facetime.apple.com/join#v=1&p=abc" });
+        case "/facetime/call": return reply({ uuid: "CALL-OUT-1", link: "https://facetime.apple.com/join#v=1&p=out" });
+        case "/validate": return reply({ valid: json.targets });
+        case "/findmy/devices": return reply({ devices: [{ id: "d1", name: "iPad" }] });
+        case "/phone/gateway": return reply({ gateway: "28818773", request: "REG-REQ?v=3;t=ABC;r=1;" });
+        default: return reply({ ok: true });
+      }
+    });
+  });
+}
+
+const get = (p, pw = PW) => fetch(`${base}${p}${p.includes("?") ? "&" : "?"}guid=${encodeURIComponent(pw)}`);
+const post = (p, body, method = "POST") => fetch(`${base}${p}?guid=${PW}`, {
+  method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body ?? {}),
+});
+const event = (ev) => fetch(`http://127.0.0.1:${INTERNAL}/engine/event`, {
+  method: "POST", headers: { "Content-Type": "application/json", "X-Engine-Token": TOKEN }, body: JSON.stringify(ev),
+});
+
+let socket;
+const received = [];
+const waitFor = async (pred, ms = 3000) => {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    const hit = received.find(pred);
+    if (hit) return hit;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error("timed out waiting for socket event");
+};
+
+before(async () => {
+  tmp = fs.mkdtempSync(path.join(os.tmpdir(), "imsg-"));
+  fake = fakeEngine();
+  await new Promise((r) => fake.listen(ENGINE, r));
+  proc = spawn(process.execPath, [path.join(here, "..", "src", "main.js")], {
+    env: { ...process.env, BB_PASSWORD: PW, IMESSAGE_ENGINE_TOKEN: TOKEN, DATA_DIR: path.join(tmp, "data"),
+      ATTACHMENTS_DIR: path.join(tmp, "att"), PORT: String(PORT), INTERNAL_PORT: String(INTERNAL),
+      ENGINE_URL: `http://127.0.0.1:${ENGINE}` },
+    stdio: ["ignore", "inherit", "inherit"],
+  });
+  for (let i = 0; i < 100; i++) {
+    try { if ((await get("/api/v1/ping")).ok) break; } catch { /* starting */ }
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  await get("/api/v1/server/info"); // loads our handles from the fake engine
+  socket = connect(base, { query: { guid: PW }, transports: ["websocket"] });
+  socket.onAny((name, data) => received.push({ name, data }));
+  await new Promise((r, j) => { socket.on("connect", r); socket.on("connect_error", j); });
+});
+
+after(() => {
+  socket?.close();
+  proc?.kill();
+  fake?.close();
+  fs.rmSync(tmp, { recursive: true, force: true });
+});
+
+test("ping needs the password", async () => {
+  assert.equal((await fetch(`${base}/api/v1/ping`)).status, 401);
+  assert.equal((await get("/api/v1/ping", "wrong")).status, 401);
+  const res = await get("/api/v1/ping");
+  assert.equal(res.status, 200);
+  assert.equal((await res.json()).data, "pong");
+});
+
+test("a socket with a wrong password is refused", async () => {
+  const bad = connect(base, { query: { guid: "nope" }, transports: ["websocket"], reconnection: false });
+  await new Promise((resolve) => bad.on("connect_error", resolve));
+  bad.close();
+});
+
+test("socket.io answers nothing, not even its handshake, without the password", async () => {
+  const anon = await fetch(`${base}/socket.io/?EIO=4&transport=polling`);
+  assert.notEqual(anon.status, 200);
+  assert.doesNotMatch(await anon.text(), /"sid"/);
+  const ok = await fetch(`${base}/socket.io/?EIO=4&transport=polling&guid=${encodeURIComponent(PW)}`);
+  assert.equal(ok.status, 200);
+  assert.match(await ok.text(), /"sid"/);
+});
+
+test("server/info reports ready, signed in, v2", async () => {
+  const d = (await (await get("/api/v1/server/info")).json()).data;
+  assert.equal(d.helper_connected, true);
+  assert.equal(d.private_api, true);
+  assert.equal(d.detected_icloud, ME_EMAIL);
+  assert.deepEqual(d.api_versions, [1, 2]);
+});
+
+test("an inbound message is stored, synced and pushed", async () => {
+  assert.equal((await event({ type: "message", guid: "IN-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`],
+    text: "hi there", timestamp: 1_700_000_000_000 })).status, 200);
+  const ev = await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-1");
+  assert.equal(ev.data.text, "hi there");
+  assert.equal(ev.data.isFromMe, false);
+  assert.equal(ev.data.handle.address, BOB);
+  assert.equal(ev.data.chats[0].guid, `iMessage;-;${BOB}`);
+  assert.equal(ev.data.chats[0].style, 45);
+
+  // idempotent: the engine may redeliver
+  await event({ type: "message", guid: "IN-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "hi there" });
+  const chats = (await (await post("/api/v1/chat/query", { with: ["lastMessage", "participants"], limit: 100 })).json()).data;
+  assert.equal(chats.length, 1);
+  assert.equal(chats[0].lastMessage.guid, "IN-1");
+  assert.equal(chats[0].participants[0].address, BOB);
+
+  const msgs = (await (await get(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}/message?limit=25&sort=DESC&with=attachment,handle`)).json()).data;
+  assert.equal(msgs.length, 1);
+  const q = (await (await post("/api/v1/message/query", { after: 1_600_000_000_000, limit: 100, sort: "ASC" })).json());
+  assert.equal(q.data[0].guid, "IN-1");
+  assert.equal(q.metadata.total, 1);
+});
+
+test("a group message makes a group chat keyed by its group id", async () => {
+  await event({ type: "message", guid: "G-1", sender: `mailto:${CAROL}`, groupId: "GROUP-UUID-1", groupName: "Trip",
+    participants: [`tel:${BOB}`, `mailto:${CAROL}`, `tel:${ME}`], text: "group hi" });
+  const ev = await waitFor((e) => e.name === "new-message" && e.data.guid === "G-1");
+  assert.equal(ev.data.chats[0].guid, "iMessage;+;GROUP-UUID-1");
+  assert.equal(ev.data.chats[0].style, 43);
+  assert.equal(ev.data.chats[0].displayName, "Trip");
+  assert.equal(ev.data.chats[0].participants.length, 2);
+});
+
+test("sending text goes through the engine and echoes with tempGuid", async () => {
+  const res = await post("/api/v1/message/text", { chatGuid: `iMessage;-;${BOB}`, tempGuid: "temp-1", message: "hello back",
+    method: "private-api" });
+  assert.equal(res.status, 200);
+  const d = (await res.json()).data;
+  assert.equal(d.tempGuid, "temp-1");
+  assert.equal(d.isFromMe, true);
+  const call = engineCalls.findLast((c) => c.path === "/send");
+  assert.deepEqual(call.body.participants.sort(), [`tel:${BOB}`, `tel:${ME}`].sort());
+  assert.equal(call.body.sender, `tel:${ME}`);
+  assert.equal(call.body.text, "hello back");
+  await waitFor((e) => e.name === "new-message" && e.data.tempGuid === "temp-1");
+});
+
+test("delivered and read receipts update the sent message", async () => {
+  await event({ type: "delivered", target: "SENT-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`] });
+  const d = await waitFor((e) => e.name === "updated-message" && e.data.guid === "SENT-1" && e.data.dateDelivered);
+  assert.ok(d.data.dateDelivered);
+  await event({ type: "read", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], timestamp: Date.now() + 1000 });
+  await waitFor((e) => e.name === "updated-message" && e.data.guid === "SENT-1" && e.data.dateRead);
+});
+
+test("tapbacks, edits and unsends", async () => {
+  await event({ type: "react", guid: "R-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "SENT-1",
+    targetPart: 0, reaction: "love", enable: true });
+  const r = await waitFor((e) => e.name === "new-message" && e.data.guid === "R-1");
+  assert.equal(r.data.associatedMessageGuid, "p:0/SENT-1");
+  assert.equal(r.data.associatedMessageType, "love");
+
+  const out = await (await post("/api/v1/message/react", { chatGuid: `iMessage;-;${BOB}`, selectedMessageGuid: "IN-1",
+    selectedMessageText: "hi there", reaction: "-like", partIndex: 0 })).json();
+  assert.equal(out.data.associatedMessageType, "-like");
+  assert.equal(engineCalls.findLast((c) => c.path === "/react").body.enable, false);
+
+  await event({ type: "edit", guid: "E-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "IN-1",
+    part: 0, text: "hi there (edited)" });
+  const e = await waitFor((x) => x.name === "updated-message" && x.data.guid === "IN-1" && x.data.dateEdited);
+  assert.equal(e.data.text, "hi there (edited)");
+
+  await event({ type: "unsend", guid: "U-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "IN-1", part: 0 });
+  const u = await waitFor((x) => x.name === "updated-message" && x.data.guid === "IN-1" && x.data.messageSummaryInfo?.[0]?.retractedParts);
+  assert.deepEqual(u.data.messageSummaryInfo[0].retractedParts, [0]);
+});
+
+test("typing and read state", async () => {
+  await event({ type: "typing", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], typing: true });
+  const t = await waitFor((e) => e.name === "typing-indicator");
+  assert.deepEqual(t.data, { display: true, guid: `iMessage;-;${BOB}` });
+  assert.equal((await post(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}/typing`)).status, 200);
+  assert.equal(engineCalls.findLast((c) => c.path === "/typing").body.typing, true);
+  assert.equal((await post(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}/read`)).status, 200);
+  await waitFor((e) => e.name === "chat-read-status-changed" && e.data.read === true);
+});
+
+test("scheduled messages are listed and sent when due", async () => {
+  const created = (await (await post("/api/v1/message/schedule", { type: "send-message",
+    payload: { chatGuid: `iMessage;-;${BOB}`, message: "later", method: "private-api" },
+    scheduledFor: Date.now() - 1000, schedule: { type: "once" } })).json()).data;
+  assert.equal(created.status, "pending");
+  const list = (await (await get("/api/v1/message/schedule")).json()).data;
+  assert.equal(list.length, 1);
+  // the 15s ticker sends it
+  await waitFor((e) => e.name === "new-message" && e.data.text === "later", 20_000);
+  const after = (await (await get("/api/v1/message/schedule")).json()).data;
+  assert.equal(after[0].status, "complete");
+  assert.equal((await post(`/api/v1/message/schedule/${created.id}`, {}, "DELETE")).status, 200);
+  assert.equal((await (await get("/api/v1/message/schedule")).json()).data.length, 0);
+});
+
+test("facetime: incoming rings, answer returns a link, outgoing call over v2", async () => {
+  await event({ type: "facetime", uuid: "CALL-1", caller: `tel:${BOB}`, isVideo: true, status: "ringing" });
+  const ring = await waitFor((e) => e.name === "ft-call-status-changed" && e.data.uuid === "CALL-1");
+  assert.equal(ring.data.status_id, 4);
+  assert.equal(ring.data.handle.address, BOB);
+  const ans = (await (await post("/api/v1/facetime/answer/CALL-1")).json()).data;
+  assert.match(ans.link, /^https:\/\/facetime\.apple\.com\//);
+  const call = (await (await post("/api/v2/facetime/call", { addresses: [BOB], video: true })).json()).data;
+  assert.equal(call.call.call_uuid, "CALL-OUT-1");
+  assert.match(call.link.url, /facetime\.apple\.com/);
+});
+
+test("attachments download only from the attachments dir", async () => {
+  const dir = path.join(tmp, "att", "ATT-1");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "photo.jpg"), "jpegbytes");
+  await event({ type: "message", guid: "IN-ATT", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "",
+    attachments: [{ guid: "ATT-1", name: "photo.jpg", mime: "image/jpeg", size: 9, path: path.join(dir, "photo.jpg") },
+      { guid: "ATT-EVIL", name: "passwd", mime: "text/plain", size: 1, path: "/etc/passwd" }] });
+  const m = await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-ATT");
+  assert.equal(m.data.attachments.length, 2);
+  const dl = await get("/api/v1/attachment/ATT-1/download");
+  assert.equal(dl.status, 200);
+  assert.equal(await dl.text(), "jpegbytes");
+  assert.equal((await get("/api/v1/attachment/ATT-EVIL/download")).status, 404);
+});
+
+test("setup endpoints proxy to the engine", async () => {
+  const gw = (await (await post("/api/v1/setup/phone/gateway", { mccmnc: "310260" })).json()).data;
+  assert.equal(gw.gateway, "28818773");
+  assert.equal((await get("/setup")).status, 200);
+  assert.equal((await fetch(`${base}/setup`)).status, 401);
+});
+
+test("repeated wrong passwords get rate limited", async () => {
+  let last;
+  for (let i = 0; i < 12; i++) last = await get("/api/v1/ping", "wrong-" + i);
+  assert.equal(last.status, 429);
+});

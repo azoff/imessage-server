@@ -1,0 +1,427 @@
+// The BlueBubbles Server REST API (/api/v1, plus /api/v2/facetime/call), as the
+// BlueBubbles Android client 2.1.6 calls it (lib/services/network/api/*.dart).
+// Every route needs the password (?guid= or ?password=). Features this server
+// does not have answer 404/501 with BlueBubbles' error shape, and the client
+// carries on without them.
+import express from "express";
+import multer from "multer";
+import { randomUUID } from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { EngineError } from "./engine.js";
+import { normalizeAddress, toUri } from "./model.js";
+
+export const ok = (res, data, extra = {}) => res.json({ status: 200, message: "Success", data, ...extra });
+export const fail = (res, status, message, type = "Server Error") =>
+  res.status(status).json({ status, message, error: { type, message } });
+
+const splitWith = (w) => (Array.isArray(w) ? w : String(w ?? "").split(","))
+  .map((s) => s.trim().toLowerCase()).filter(Boolean);
+const int = (v, d) => (v === undefined || v === null || v === "" || Number.isNaN(Number(v)) ? d : Number(v));
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+
+export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir, info }) {
+  const r = express.Router();
+  const upload = multer({ dest: path.join(attachmentsDir, "incoming-uploads"), limits: { fileSize: 100 * 1024 * 1024 } });
+  const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
+
+  const chatOr404 = (res, guid) => {
+    const chat = model.q.chatByGuid.get(guid);
+    if (!chat) fail(res, 404, "Chat does not exist!", "Not Found");
+    return chat;
+  };
+
+  // ── Server ───────────────────────────────────────────────────────────────
+  r.get("/ping", (req, res) => ok(res, "pong"));
+
+  r.get("/server/info", wrap(async (req, res) => {
+    const st = await engine.refreshStatus();
+    const email = (st.handles ?? []).map(normalizeAddress).find((h) => h.includes("@")) ?? null;
+    ok(res, {
+      computer_id: "imessage-server",
+      os_version: "15.1",
+      server_version: "1.9.9",
+      server_build_version: info.version,
+      api_versions: [1, 2],
+      private_api: true,
+      helper_connected: st.state === "ready",
+      proxy_service: "dynamic-dns",
+      detected_icloud: email,
+      detected_imessage: email,
+      macos_time_sync: null,
+      local_ipv4s: [],
+      local_ipv6s: [],
+      // imessage-server extras, for scripts and the setup page:
+      engine_state: st.state,
+      engine_detail: st.detail ?? null,
+      handles: st.handles ?? [],
+    });
+  }));
+
+  r.get("/server/statistics/totals", (req, res) => ok(res, {
+    handles: db.prepare("SELECT COUNT(*) n FROM handle").get().n,
+    messages: db.prepare("SELECT COUNT(*) n FROM message").get().n,
+    chats: db.prepare("SELECT COUNT(*) n FROM chat").get().n,
+    attachments: db.prepare("SELECT COUNT(*) n FROM attachment").get().n,
+  }));
+
+  // Firebase: the client's push config and its device token. Without credentials the
+  // client is told so ("Google Services file not found.") and keeps its socket open instead.
+  r.get("/fcm/client", (req, res) =>
+    fcm.enabled ? ok(res, fcm.clientConfig) : fail(res, 500, "Google Services file not found."));
+  r.post("/fcm/device", (req, res) => {
+    if (!fcm.enabled) return fail(res, 500, "Google Services file not found.");
+    try { fcm.register(req.body.name, req.body.identifier); } catch (e) { return fail(res, 400, e.message, "Validation Error"); }
+    ok(res, null);
+  });
+
+  // ── Chats ────────────────────────────────────────────────────────────────
+  r.get("/chat/count", (req, res) => ok(res, { total: db.prepare("SELECT COUNT(*) n FROM chat").get().n, breakdown: {} }));
+
+  r.post("/chat/query", (req, res) => {
+    const w = splitWith(req.body.with);
+    const limit = clamp(int(req.body.limit, 1000), 1, 1000);
+    const offset = int(req.body.offset, 0);
+    const rows = db.prepare(`SELECT c.*, (SELECT MAX(date_created) FROM message m WHERE m.chat_rowid = c.rowid) AS last_at
+      FROM chat c ORDER BY last_at DESC NULLS LAST, c.rowid DESC LIMIT ? OFFSET ?`).all(limit, offset);
+    const total = db.prepare("SELECT COUNT(*) n FROM chat").get().n;
+    ok(res, rows.map((c) => model.chatJson(c, {
+      withLastMessage: w.includes("lastmessage") || w.includes("last-message"),
+      withParticipants: true,
+    })), { metadata: { count: rows.length, total, offset, limit } });
+  });
+
+  r.get("/chat/:guid", (req, res) => {
+    const chat = chatOr404(res, req.params.guid);
+    if (!chat) return;
+    const w = splitWith(req.query.with);
+    ok(res, model.chatJson(chat, { withLastMessage: w.includes("lastmessage"), withParticipants: true }));
+  });
+
+  r.get("/chat/:guid/message", (req, res) => {
+    const chat = chatOr404(res, req.params.guid);
+    if (!chat) return;
+    const { rows, metadata } = queryMessages({ ...req.query, chatGuid: chat.guid });
+    ok(res, rows.map((m) => model.messageJson(m, { withChats: false })), { metadata });
+  });
+
+  r.post("/chat/new", wrap(async (req, res) => {
+    const addresses = (req.body.addresses ?? []).map(normalizeAddress).filter(Boolean);
+    if (!addresses.length) return fail(res, 400, "No addresses provided!", "Validation Error");
+    const { chat } = model.resolveChat({ participants: [...addresses, ...model.myHandles.slice(0, 1)] });
+    if (req.body.message) await sendText({ chat, text: req.body.message });
+    ok(res, model.chatJson(model.q.chatByGuid.get(chat.guid), { withLastMessage: true }));
+  }));
+
+  r.post("/chat/:guid/read", wrap(async (req, res) => {
+    const chat = chatOr404(res, req.params.guid);
+    if (!chat) return;
+    db.prepare("UPDATE chat SET last_read_at = ? WHERE rowid = ?").run(Date.now(), chat.rowid);
+    io.emit("chat-read-status-changed", { chatGuid: chat.guid, read: true });
+    const last = db.prepare("SELECT guid FROM message WHERE chat_rowid = ? AND is_from_me = 0 ORDER BY date_created DESC LIMIT 1").get(chat.rowid);
+    if (last) await engine.post("/read", { ...model.sendTarget(chat), target: last.guid }).catch(() => {});
+    ok(res, null);
+  }));
+
+  r.post("/chat/:guid/unread", (req, res) => {
+    const chat = chatOr404(res, req.params.guid);
+    if (!chat) return;
+    db.prepare("UPDATE chat SET last_read_at = NULL WHERE rowid = ?").run(chat.rowid);
+    io.emit("chat-read-status-changed", { chatGuid: chat.guid, read: false });
+    ok(res, null);
+  });
+
+  const typing = (on) => wrap(async (req, res) => {
+    const chat = chatOr404(res, req.params.guid);
+    if (!chat) return;
+    await engine.post("/typing", { ...model.sendTarget(chat), typing: on });
+    ok(res, null);
+  });
+  r.post("/chat/:guid/typing", typing(true));
+  r.delete("/chat/:guid/typing", typing(false));
+
+  // ── Handles ──────────────────────────────────────────────────────────────
+  r.get("/handle/count", (req, res) => ok(res, { total: db.prepare("SELECT COUNT(*) n FROM handle").get().n }));
+
+  r.post("/handle/query", (req, res) => {
+    const limit = clamp(int(req.body.limit, 1000), 1, 1000);
+    const offset = int(req.body.offset, 0);
+    const rows = req.body.address
+      ? db.prepare("SELECT * FROM handle WHERE address = ?").all(normalizeAddress(req.body.address))
+      : db.prepare("SELECT * FROM handle ORDER BY rowid LIMIT ? OFFSET ?").all(limit, offset);
+    const total = db.prepare("SELECT COUNT(*) n FROM handle").get().n;
+    ok(res, rows.map((h) => model.handleJson(h)), { metadata: { count: rows.length, total, offset, limit } });
+  });
+
+  const availability = (kind) => wrap(async (req, res) => {
+    const address = normalizeAddress(req.query.address);
+    if (!address) return fail(res, 400, "No address provided!", "Validation Error");
+    const out = await engine.post("/validate", { targets: [toUri(address)], facetime: kind === "facetime" });
+    ok(res, { available: (out.valid ?? []).length > 0 });
+  });
+  r.get("/handle/availability/imessage", availability("imessage"));
+  r.get("/handle/availability/facetime", availability("facetime"));
+
+  r.get("/handle/:address", (req, res) => {
+    const h = model.q.handleByAddr.get(normalizeAddress(req.params.address));
+    if (!h) return fail(res, 404, "Handle does not exist!", "Not Found");
+    ok(res, model.handleJson(h));
+  });
+
+  // ── Messages ─────────────────────────────────────────────────────────────
+  function queryMessages(p) {
+    const where = [];
+    const args = [];
+    if (p.chatGuid) {
+      where.push("m.chat_rowid = (SELECT rowid FROM chat WHERE guid = ?)");
+      args.push(p.chatGuid);
+    }
+    // `after`/`before` are ms. Incremental sync asks for what changed since its last sync,
+    // so `after` matches edits, receipts and retractions too (date_updated).
+    if (p.after !== undefined && p.after !== null && p.after !== "") {
+      where.push("(m.date_created > ? OR m.date_updated > ?)");
+      args.push(int(p.after, 0), int(p.after, 0));
+    }
+    if (p.before !== undefined && p.before !== null && p.before !== "") {
+      where.push("m.date_created < ?");
+      args.push(int(p.before, 0));
+    }
+    const sort = String(p.sort ?? "DESC").toUpperCase() === "ASC" ? "ASC" : "DESC";
+    const limit = clamp(int(p.limit, 100), 1, 1000);
+    const offset = int(p.offset, 0);
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    const rows = db.prepare(`SELECT m.* FROM message m ${clause} ORDER BY m.date_created ${sort}, m.rowid ${sort} LIMIT ? OFFSET ?`)
+      .all(...args, limit, offset);
+    const total = db.prepare(`SELECT COUNT(*) n FROM message m ${clause}`).get(...args).n;
+    return { rows, metadata: { count: rows.length, total, offset, limit } };
+  }
+
+  const countMessages = (req, res, column) => {
+    const where = [];
+    const args = [];
+    if (req.query.after) { where.push(`${column} > ?`); args.push(int(req.query.after, 0)); }
+    if (req.query.before) { where.push(`${column} < ?`); args.push(int(req.query.before, 0)); }
+    if (req.query.chatGuid) { where.push("chat_rowid = (SELECT rowid FROM chat WHERE guid = ?)"); args.push(req.query.chatGuid); }
+    const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
+    ok(res, { total: db.prepare(`SELECT COUNT(*) n FROM message ${clause}`).get(...args).n });
+  };
+  r.get("/message/count", (req, res) => countMessages(req, res, "date_created"));
+  r.get("/message/count/updated", (req, res) => countMessages(req, res, "date_updated"));
+  r.get("/message/count/me", (req, res) => ok(res, { total: db.prepare("SELECT COUNT(*) n FROM message WHERE is_from_me = 1").get().n }));
+
+  r.post("/message/query", (req, res) => {
+    // Incremental sync files each message under message.chats[0], so chats are always included.
+    const { rows, metadata } = queryMessages(req.body ?? {});
+    ok(res, rows.map((m) => model.messageJson(m)), { metadata });
+  });
+
+  // ── Scheduled messages (before /message/:guid so "schedule" isn't a guid) ──
+  r.get("/message/schedule", (req, res) => ok(res, scheduler.list()));
+  r.post("/message/schedule", (req, res) => {
+    try { ok(res, scheduler.create(req.body)); } catch (e) { fail(res, 400, e.message, "Validation Error"); }
+  });
+  r.put("/message/schedule/:id", (req, res) => {
+    try { ok(res, scheduler.update(Number(req.params.id), req.body)); } catch (e) { fail(res, e.status ?? 400, e.message); }
+  });
+  r.delete("/message/schedule/:id", (req, res) => {
+    scheduler.remove(Number(req.params.id));
+    ok(res, null);
+  });
+
+  r.get("/message/:guid", (req, res) => {
+    const m = model.q.msgByGuid.get(req.params.guid);
+    if (!m) return fail(res, 404, "Message does not exist!", "Not Found");
+    ok(res, model.messageJson(m));
+  });
+
+  /** Sends through the engine, records the outgoing row, echoes it to every client. */
+  async function sendText({ chat, text, subject, effect, replyGuid, replyPart, attachments = [], tempGuid }) {
+    const target = model.sendTarget(chat);
+    let reply = null;
+    if (replyGuid) {
+      const orig = model.q.msgByGuid.get(replyGuid);
+      reply = { guid: replyGuid, part: `${replyPart ?? 0}:0:${(orig?.text ?? "").length}` };
+    }
+    const sent = await engine.post("/send", {
+      ...target, text: text ?? "", subject: subject || null, effect: effect || null,
+      replyGuid: reply?.guid ?? null, replyPart: reply?.part ?? null,
+      attachments: attachments.map((a) => ({ path: a.path, name: a.name, mime: a.mime })),
+    });
+    const now = Date.now();
+    db.prepare(`INSERT INTO message (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
+      thread_guid, thread_part) VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`)
+      .run(sent.guid, chat.rowid, text ?? "", subject || null, effect || null, sent.timestamp || now, now,
+        reply?.guid ?? null, reply?.part ?? null);
+    const m = model.q.msgByGuid.get(sent.guid);
+    for (const a of attachments) {
+      db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1) ON CONFLICT(guid) DO NOTHING`)
+        .run(a.guid, m.rowid, a.name, a.mime, a.uti ?? null, a.size, a.path);
+    }
+    const json = model.messageJson(m, { tempGuid });
+    io.emit("new-message", json);
+    return json;
+  }
+
+  r.post("/message/text", wrap(async (req, res) => {
+    const b = req.body ?? {};
+    const chat = chatOr404(res, b.chatGuid);
+    if (!chat) return;
+    ok(res, await sendText({ chat, text: b.message, subject: b.subject, effect: b.effectId, replyGuid: b.selectedMessageGuid,
+      replyPart: b.partIndex, tempGuid: b.tempGuid }));
+  }));
+
+  r.post("/message/attachment", upload.single("attachment"), wrap(async (req, res) => {
+    const b = req.body ?? {};
+    const chat = chatOr404(res, b.chatGuid);
+    if (!chat) return;
+    if (!req.file) return fail(res, 400, "No attachment provided!", "Validation Error");
+    const guid = randomUUID().toUpperCase();
+    const name = path.basename(b.name || req.file.originalname || "attachment");
+    const dir = path.join(attachmentsDir, guid);
+    fs.mkdirSync(dir, { recursive: true });
+    const dest = path.join(dir, name);
+    fs.renameSync(req.file.path, dest);
+    const att = { guid, name, mime: req.file.mimetype || "application/octet-stream", size: req.file.size, path: dest };
+    ok(res, await sendText({ chat, text: "", subject: b.subject, effect: b.effectId, replyGuid: b.selectedMessageGuid,
+      replyPart: b.partIndex, attachments: [att], tempGuid: b.tempGuid }));
+  }));
+
+  r.post("/message/react", wrap(async (req, res) => {
+    const b = req.body ?? {};
+    const chat = chatOr404(res, b.chatGuid);
+    if (!chat) return;
+    let name = String(b.reaction ?? "");
+    const enable = !name.startsWith("-");
+    name = name.replace(/^-/, "");
+    if (name === "emoji") name = b.emoji;
+    const sent = await engine.post("/react", { ...model.sendTarget(chat), target: b.selectedMessageGuid,
+      targetPart: int(b.partIndex, 0), targetText: b.selectedMessageText ?? "", reaction: name, enable });
+    const now = Date.now();
+    const type = ["love", "like", "dislike", "laugh", "emphasize", "question"].includes(name) ? name : "emoji";
+    db.prepare(`INSERT INTO message (guid, chat_rowid, is_from_me, date_created, date_updated, associated_guid, associated_type,
+      associated_emoji) VALUES (?, ?, 1, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`)
+      .run(sent.guid, chat.rowid, now, now, `p:${int(b.partIndex, 0)}/${b.selectedMessageGuid}`,
+        enable ? type : `-${type}`, type === "emoji" ? name : null);
+    const json = model.messageJson(model.q.msgByGuid.get(sent.guid), { tempGuid: b.tempGuid });
+    io.emit("new-message", json);
+    ok(res, json);
+  }));
+
+  r.post("/message/:guid/edit", wrap(async (req, res) => {
+    const m = model.q.msgByGuid.get(req.params.guid);
+    if (!m) return fail(res, 404, "Message does not exist!", "Not Found");
+    const chat = model.q.chatById.get(m.chat_rowid);
+    const part = int(req.body.partIndex, 0);
+    await engine.post("/edit", { ...model.sendTarget(chat), target: m.guid, part, text: req.body.editedMessage ?? "" });
+    const now = Date.now();
+    const info = (m.summary_info ? JSON.parse(m.summary_info) : [{}])[0] ?? {};
+    info.editedParts = [...new Set([...(info.editedParts ?? []), part])];
+    db.prepare("UPDATE message SET text = ?, date_edited = ?, summary_info = ?, date_updated = ? WHERE rowid = ?")
+      .run(req.body.editedMessage ?? "", now, JSON.stringify([info]), now, m.rowid);
+    const json = model.messageJson(model.q.msgById.get(m.rowid));
+    io.emit("updated-message", json);
+    ok(res, json);
+  }));
+
+  r.post("/message/:guid/unsend", wrap(async (req, res) => {
+    const m = model.q.msgByGuid.get(req.params.guid);
+    if (!m) return fail(res, 404, "Message does not exist!", "Not Found");
+    const chat = model.q.chatById.get(m.chat_rowid);
+    const part = int(req.body.partIndex, 0);
+    await engine.post("/unsend", { ...model.sendTarget(chat), target: m.guid, part });
+    const now = Date.now();
+    const info = (m.summary_info ? JSON.parse(m.summary_info) : [{}])[0] ?? {};
+    info.retractedParts = [...new Set([...(info.retractedParts ?? []), part])];
+    db.prepare("UPDATE message SET text = '', date_edited = ?, summary_info = ?, date_updated = ? WHERE rowid = ?")
+      .run(now, JSON.stringify([info]), now, m.rowid);
+    const json = model.messageJson(model.q.msgById.get(m.rowid));
+    io.emit("updated-message", json);
+    ok(res, json);
+  }));
+
+  // ── Attachments ──────────────────────────────────────────────────────────
+  r.get("/attachment/count", (req, res) => ok(res, { total: db.prepare("SELECT COUNT(*) n FROM attachment").get().n }));
+  r.get("/attachment/:guid", (req, res) => {
+    const a = db.prepare("SELECT * FROM attachment WHERE guid = ?").get(req.params.guid);
+    if (!a) return fail(res, 404, "Attachment does not exist!", "Not Found");
+    ok(res, model.attachmentJson(a));
+  });
+  r.get("/attachment/:guid/download", (req, res) => {
+    const a = db.prepare("SELECT * FROM attachment WHERE guid = ?").get(req.params.guid);
+    if (!a || !a.path) return fail(res, 404, "Attachment does not exist!", "Not Found");
+    const resolved = path.resolve(a.path);
+    if (!resolved.startsWith(path.resolve(attachmentsDir) + path.sep) || !fs.existsSync(resolved)) {
+      return fail(res, 404, "Attachment file is missing!", "Not Found");
+    }
+    res.type(a.mime_type || "application/octet-stream");
+    res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(a.transfer_name)}"`);
+    res.sendFile(resolved);
+  });
+
+  // ── FaceTime ─────────────────────────────────────────────────────────────
+  r.post("/facetime/answer/:uuid", wrap(async (req, res) => {
+    const out = await engine.post("/facetime/answer", { uuid: req.params.uuid });
+    db.prepare("UPDATE facetime_call SET status = 'answered', link = ?, updated = ? WHERE uuid = ?").run(out.link, Date.now(), req.params.uuid);
+    ok(res, { link: out.link });
+  }));
+  r.post("/facetime/leave/:uuid", wrap(async (req, res) => {
+    await engine.post("/facetime/leave", { uuid: req.params.uuid });
+    db.prepare("UPDATE facetime_call SET status = 'ended', updated = ? WHERE uuid = ?").run(Date.now(), req.params.uuid);
+    ok(res, null);
+  }));
+  r.post("/facetime/decline/:uuid", wrap(async (req, res) => {
+    await engine.post("/facetime/decline", { uuid: req.params.uuid });
+    ok(res, null);
+  }));
+
+  // ── Find My ──────────────────────────────────────────────────────────────
+  r.get("/icloud/findmy/devices", wrap(async (req, res) => ok(res, (await engine.get("/findmy/devices")).devices)));
+  r.post("/icloud/findmy/devices/refresh", wrap(async (req, res) => ok(res, (await engine.post("/findmy/devices/refresh")).devices)));
+  r.get("/icloud/findmy/friends", wrap(async (req, res) => ok(res, (await engine.get("/findmy/friends")).friends)));
+  r.post("/icloud/findmy/friends/refresh", wrap(async (req, res) => ok(res, (await engine.post("/findmy/friends/refresh")).friends)));
+
+  // ── Contacts: none on the server; the client uses the phone's own. ───────
+  r.get("/contact", (req, res) => ok(res, []));
+  r.post("/contact/query", (req, res) => ok(res, []));
+
+  // ── Setup (imessage-server only; driven by /setup and phone-setup) ───────
+  r.get("/setup/status", wrap(async (req, res) => ok(res, await engine.refreshStatus())));
+  r.post("/setup/phone/gateway", wrap(async (req, res) => ok(res, await engine.post("/phone/gateway", { mccmnc: req.body.mccmnc }))));
+  r.post("/setup/phone", wrap(async (req, res) => ok(res, await engine.post("/phone", { response: req.body.response }))));
+  r.post("/setup/phone/skip", wrap(async (req, res) => ok(res, await engine.post("/phone/skip"))));
+  r.post("/setup/login", wrap(async (req, res) =>
+    ok(res, await engine.post("/login", { username: req.body.username, password: req.body.password }))));
+  r.post("/setup/2fa", wrap(async (req, res) => ok(res, await engine.post("/login/2fa", { code: req.body.code }))));
+
+  r.use((req, res) => fail(res, 404, `Not supported by this server: ${req.method} ${req.path}`, "Not Found"));
+
+  // eslint-disable-next-line no-unused-vars
+  r.use((err, req, res, next) => {
+    if (err instanceof EngineError) return fail(res, err.status === 503 ? 503 : 500, err.message, "iMessage Error");
+    console.error(`[api] ${req.method} ${req.path}: ${err.stack ?? err}`);
+    fail(res, 500, err.message ?? "Internal error");
+  });
+
+  return { router: r, sendText };
+}
+
+/** POST /api/v2/facetime/call: ring one address and hand back a join link. */
+export function buildApiV2({ db, model, engine }) {
+  const r = express.Router();
+  r.post("/facetime/call", async (req, res) => {
+    const address = normalizeAddress((req.body.addresses ?? [])[0]);
+    if (!address) return fail(res, 400, "No address provided!", "Validation Error");
+    try {
+      const out = await engine.post("/facetime/call", { target: toUri(address), video: req.body.video !== false });
+      const now = Date.now();
+      db.prepare(`INSERT INTO facetime_call (uuid, caller, is_video, status, link, created, updated) VALUES (?, ?, ?, 'outgoing', ?, ?, ?)
+        ON CONFLICT(uuid) DO NOTHING`).run(out.uuid, address, req.body.video !== false ? 1 : 0, out.link, now, now);
+      ok(res, { link: { url: out.link }, call: { call_uuid: out.uuid, status: "ringing", is_video: req.body.video !== false, address } });
+    } catch (e) {
+      fail(res, e.status === 400 ? 400 : 500, e.message, "FaceTime Error");
+    }
+  });
+  r.use((req, res) => fail(res, 404, `Not supported by this server: ${req.method} ${req.path}`, "Not Found"));
+  return r;
+}

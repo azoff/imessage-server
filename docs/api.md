@@ -1,0 +1,167 @@
+# API
+
+imessage-server speaks the [BlueBubbles server](https://bluebubbles.app) API,
+the subset the BlueBubbles Android app (2.1.x) uses, so that app works against
+it unchanged. Any other client can use the same REST and socket.io surface.
+
+## Auth
+
+Every route needs the password (`BB_PASSWORD`), including `/api/v1/ping` and
+the socket.io handshake. Send it any of these ways:
+
+| Where | Form |
+| --- | --- |
+| Query | `?guid=<password>` (what BlueBubbles sends) or `?password=<password>` |
+| Header | `X-BB-Password: <password>` |
+| Header | `Authorization: Bearer <password>` |
+
+A header keeps the password out of proxy logs; prefer it when your client can
+set one. socket.io takes the same query parameters or headers on its
+connection request.
+
+Limits per client IP: 600 requests a minute, and 10 wrong passwords in 10
+minutes block the IP for 15 minutes (HTTP 429).
+
+## Responses
+
+```json
+{ "status": 200, "message": "Success", "data": ..., "metadata": { ... } }
+```
+
+Errors carry `status`, `message` and `error: { type, message }`. Times are
+milliseconds since the Unix epoch.
+
+## Addresses and chats
+
+- Handles are E.164 phone numbers (`+15555550123`) or lowercase email addresses.
+- A one-to-one chat's guid is `iMessage;-;<address>`; a group's is
+  `iMessage;+;<group id>`.
+- **Self-chat:** messages to yourself live in `iMessage;-;<your own handle>`,
+  for example `iMessage;-;+15555550100`. `GET /api/v1/server/info` lists your
+  handles under `handles` (as `tel:` / `mailto:` URIs).
+
+## REST
+
+All under `/api/v1` unless noted.
+
+### Server
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/ping` | `data: "pong"` |
+| GET | `/server/info` | `helper_connected` is true when the engine is signed in. Extras: `engine_state`, `engine_detail`, `handles` |
+| GET | `/server/statistics/totals` | handle, message, chat, attachment counts |
+| GET | `/fcm/client` | the Firebase client config, or 500 "Google Services file not found." without Firebase |
+| POST | `/fcm/device` | `{ name, identifier }`: register an FCM token |
+
+### Chats
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/chat/count` | |
+| POST | `/chat/query` | `{ limit, offset, with: ["lastMessage", "participants"] }` |
+| GET | `/chat/:guid` | |
+| GET | `/chat/:guid/message` | `?limit&offset&after&before&sort` |
+| POST | `/chat/new` | `{ addresses: [...], message }`: start a chat (and send the first message) |
+| POST | `/chat/:guid/read`, `/chat/:guid/unread` | |
+| POST / DELETE | `/chat/:guid/typing` | start / stop our typing indicator |
+
+### Messages
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/message/count`, `/message/count/updated`, `/message/count/me` | `?after&before` |
+| POST | `/message/query` | `{ chatGuid?, after?, before?, limit?, offset?, sort? }`. `after` matches messages created **or updated** after it, for incremental sync. Each message includes `chats` |
+| GET | `/message/:guid` | |
+| POST | `/message/text` | `{ chatGuid, message, tempGuid?, subject?, effectId?, selectedMessageGuid?, partIndex? }`. The echo carries `tempGuid` |
+| POST | `/message/attachment` | multipart: `attachment` file, `chatGuid`, `tempGuid`, `name`, and optionally `subject`, `effectId`, `selectedMessageGuid`, `partIndex` |
+| POST | `/message/react` | `{ chatGuid, selectedMessageGuid, selectedMessageText?, reaction, partIndex?, emoji? }`. `reaction` is love, like, dislike, laugh, emphasize or question (prefix `-` to remove); an emoji tapback is `reaction: "emoji"` plus `emoji` |
+| POST | `/message/:guid/edit` | `{ editedMessage, partIndex? }` |
+| POST | `/message/:guid/unsend` | `{ partIndex? }` |
+| GET / POST | `/message/schedule` | list / create: `{ type: "send-message", payload: { chatGuid, message }, scheduledFor, schedule: { type: "once" } }`, or `{ type: "recurring", interval, intervalType: hourly…yearly }` |
+| PUT / DELETE | `/message/schedule/:id` | |
+
+### Attachments
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/attachment/count` | |
+| GET | `/attachment/:guid` | metadata |
+| GET | `/attachment/:guid/download` | the file |
+
+### Handles
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/handle/count` | |
+| POST | `/handle/query` | |
+| GET | `/handle/:address` | |
+| GET | `/handle/availability/imessage`, `/handle/availability/facetime` | `?address=`: is it reachable on iMessage / FaceTime |
+
+### FaceTime
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| POST | `/facetime/answer/:uuid` | `data.link`: a join link for the ringing call; the browser's request to join is approved automatically |
+| POST | `/facetime/leave/:uuid`, `/facetime/decline/:uuid` | |
+| POST | `/api/v2/facetime/call` | `{ addresses: [address], video? }` → `{ link: { url }, call: { call_uuid, status, is_video, address } }` |
+
+### Find My
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/icloud/findmy/devices`, `/icloud/findmy/friends` | |
+| POST | `/icloud/findmy/devices/refresh`, `/icloud/findmy/friends/refresh` | |
+
+### Setup (imessage-server only)
+
+Used by `/setup` and the phone-setup app: `GET /setup/status`,
+`POST /setup/phone/gateway {mccmnc}`, `POST /setup/phone {response}`,
+`POST /setup/phone/skip`, `POST /setup/login {username, password}`,
+`POST /setup/2fa {code}`.
+
+## socket.io events
+
+Connect to the server's root with the password (see Auth). Events go to every
+connected client, and through Firebase to registered devices.
+
+| Event | Payload |
+| --- | --- |
+| `new-message` | a message object (below). Our own sends echo here too, with `tempGuid` |
+| `updated-message` | a message object: delivered, read, edited, unsent, failed (`error` > 0) |
+| `typing-indicator` | `{ display: boolean, guid: <chat guid> }` |
+| `chat-read-status-changed` | `{ chatGuid, read }` |
+| `group-name-change` | a message object with `groupTitle` |
+| `ft-call-status-changed` | `{ uuid, status_id, status, handle: { address }, address, is_audio }`. `status_id` 4 rings, 1 answered, 6 ended |
+
+Participant changes in a group arrive as a `new-message` with `itemType: 1`.
+
+### Message object
+
+```json
+{
+  "guid": "4F0D…",
+  "text": "hi",
+  "subject": null,
+  "isFromMe": false,
+  "handle": { "address": "+15555550123", "service": "iMessage" },
+  "dateCreated": 1765276800000,
+  "dateDelivered": null,
+  "dateRead": null,
+  "dateEdited": null,
+  "associatedMessageGuid": null,
+  "associatedMessageType": null,
+  "threadOriginatorGuid": null,
+  "itemType": 0,
+  "groupTitle": null,
+  "error": 0,
+  "attachments": [ { "guid": "…", "mimeType": "image/jpeg", "transferName": "IMG_0001.jpeg", "totalBytes": 123456 } ],
+  "chats": [ { "guid": "iMessage;-;+15555550123", "style": 45, "participants": [ … ] } ],
+  "tempGuid": "only on the echo of our own send"
+}
+```
+
+Tapbacks are messages whose `associatedMessageGuid` is `p:<part>/<target guid>`
+and whose `associatedMessageType` is the reaction (a `-` prefix removes it).
+An unsend sets `dateEdited` and lists the part in
+`messageSummaryInfo[0].retractedParts`.

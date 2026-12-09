@@ -1,0 +1,32 @@
+{
+  "name": "imessage-server",
+  "version": "0.1.0",
+  "description": "A BlueBubbles-compatible iMessage server: REST + socket.io in front of a headless OpenBubbles backend",
+  "type": "module",
+  "main": "src/main.js",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/main.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "better-sqlite3": "12.11.1",
+    "express": "4.22.3",
+    "multer": "2.5.0",
+    "socket.io": "4.8.4"
+  },
+  "devDependencies": {
+    "socket.io-client": "4.8.4"
+  },
+  "overrides": {
+    "ws": "8.23.1"
+  },
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/azoff/imessage-server.git"
+  },
+  "private": true
+}

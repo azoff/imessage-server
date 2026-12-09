@@ -1,0 +1,26 @@
+imessage-server
+Copyright 2026 the imessage-server authors
+
+This product is licensed under the Apache License, Version 2.0 (LICENSE).
+
+Third-party software the engine image downloads and loads at build time
+(nothing from it is included in this repository):
+
+OpenBubbles 2.0 desktop backend (backend-jvm.jar and its dependency jars)
+  https://github.com/OpenBubbles/openbubbles-app, Apache License 2.0.
+
+librust_bridge.so, built from rustpush
+  https://github.com/OpenBubbles/rustpush, Server Side Public License v1.
+  Running the engine as a service for other people may bring SSPL's
+  section 13 into play; self-hosting for yourself does not.
+
+libheif, libde265 (LGPL), libopus (BSD), rvoip-codec-core (MIT): licence
+  texts ship in the OpenBubbles release, at /opt/openbubbles/licenses in
+  the engine image.
+
+The server's npm dependencies are listed in server/package-lock.json, each
+under its own licence.
+
+"iMessage", "FaceTime" and "Find My" are trademarks of Apple Inc. This
+project is not affiliated with or endorsed by Apple, OpenBubbles or
+BlueBubbles.

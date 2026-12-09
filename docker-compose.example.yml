@@ -1,0 +1,37 @@
+# imessage-server and its engine. Put an https reverse proxy (with websockets)
+# in front of imessage-server:1234; see README, "Run it".
+services:
+  imessage-engine:
+    build: https://github.com/azoff/imessage-server.git#v0.1.0:engine
+    image: imessage-engine:0.1.0
+    restart: unless-stopped
+    environment:
+      - RELAY_HOST=${RELAY_HOST:?}                    # https://your-registration-relay
+      - RELAY_CODE=${RELAY_CODE:?}                    # shown by Validation Relay on the iPhone
+      - IMESSAGE_ENGINE_TOKEN=${IMESSAGE_ENGINE_TOKEN:?}
+      - SERVER_EVENTS_URL=http://imessage-server:1235/engine/event
+    volumes:
+      # The device registration. Never delete it: signing in again is a new device.
+      - ./data/engine:/data
+      - ./data/attachments:/attachments
+    networks: [imessage]
+
+  imessage-server:
+    image: ghcr.io/azoff/imessage-server:0.1.0
+    restart: unless-stopped
+    environment:
+      - BB_PASSWORD=${BB_PASSWORD:?}
+      - IMESSAGE_ENGINE_TOKEN=${IMESSAGE_ENGINE_TOKEN:?}
+      - ENGINE_URL=http://imessage-engine:3021
+    volumes:
+      - ./data/server:/data
+      - ./data/attachments:/attachments
+      - ./data/firebase:/firebase:ro                  # optional: google-services.json + service-account.json
+    ports:
+      - "127.0.0.1:1234:1234"                         # or join your proxy's network instead
+    depends_on: [imessage-engine]
+    networks: [imessage]
+
+# Both images run as uid 1000: create ./data/* owned by it before the first start.
+networks:
+  imessage:

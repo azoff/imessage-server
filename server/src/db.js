@@ -1,0 +1,96 @@
+// SQLite history: handles, chats, messages, attachments, scheduled messages.
+// The engine is the only writer of iMessage traffic (through ingest.js); the
+// API reads, and writes only outgoing messages and schedules.
+import Database from "better-sqlite3";
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS handle (
+  rowid      INTEGER PRIMARY KEY,
+  address    TEXT NOT NULL UNIQUE,          -- E.164 phone or lowercased email
+  service    TEXT NOT NULL DEFAULT 'iMessage'
+);
+CREATE TABLE IF NOT EXISTS chat (
+  rowid        INTEGER PRIMARY KEY,
+  guid         TEXT NOT NULL UNIQUE,        -- iMessage;-;<address> or iMessage;+;<group id>
+  identifier   TEXT NOT NULL,               -- the address, or the group id
+  group_id     TEXT,                        -- Apple's sender_guid for groups
+  display_name TEXT,
+  style        INTEGER NOT NULL,            -- 45 one-to-one, 43 group
+  my_handle    TEXT,                        -- which of our handles this chat uses
+  is_archived  INTEGER NOT NULL DEFAULT 0,
+  last_read_at INTEGER                      -- ms; null = has unread
+);
+CREATE TABLE IF NOT EXISTS chat_handle (
+  chat_rowid   INTEGER NOT NULL REFERENCES chat(rowid) ON DELETE CASCADE,
+  handle_rowid INTEGER NOT NULL REFERENCES handle(rowid),
+  PRIMARY KEY (chat_rowid, handle_rowid)
+);
+CREATE TABLE IF NOT EXISTS message (
+  rowid           INTEGER PRIMARY KEY,
+  guid            TEXT NOT NULL UNIQUE,
+  chat_rowid      INTEGER NOT NULL REFERENCES chat(rowid) ON DELETE CASCADE,
+  handle_rowid    INTEGER REFERENCES handle(rowid),  -- sender; null when from me
+  is_from_me      INTEGER NOT NULL,
+  text            TEXT,
+  subject         TEXT,
+  effect          TEXT,
+  date_created    INTEGER NOT NULL,                  -- ms
+  date_delivered  INTEGER,
+  date_read       INTEGER,
+  date_edited     INTEGER,
+  date_updated    INTEGER NOT NULL,                  -- ms; drives incremental sync
+  associated_guid TEXT,                              -- tapbacks: p:<part>/<target guid>
+  associated_type TEXT,                              -- love, -love, emoji, ...
+  associated_emoji TEXT,
+  thread_guid     TEXT,                              -- reply target
+  thread_part     TEXT,
+  item_type       INTEGER NOT NULL DEFAULT 0,        -- 0 message, 1 participants, 2 rename
+  group_action    INTEGER NOT NULL DEFAULT 0,
+  group_title     TEXT,
+  summary_info    TEXT,                              -- JSON messageSummaryInfo
+  error           INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS message_chat_date ON message(chat_rowid, date_created);
+CREATE INDEX IF NOT EXISTS message_updated ON message(date_updated);
+CREATE INDEX IF NOT EXISTS message_created ON message(date_created);
+CREATE TABLE IF NOT EXISTS attachment (
+  rowid         INTEGER PRIMARY KEY,
+  guid          TEXT NOT NULL UNIQUE,
+  message_rowid INTEGER NOT NULL REFERENCES message(rowid) ON DELETE CASCADE,
+  transfer_name TEXT NOT NULL,
+  mime_type     TEXT,
+  uti           TEXT,
+  total_bytes   INTEGER NOT NULL DEFAULT 0,
+  path          TEXT,                                -- under ATTACHMENTS_DIR; null until downloaded
+  is_outgoing   INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS scheduled_message (
+  id            INTEGER PRIMARY KEY,
+  type          TEXT NOT NULL,                       -- send-message
+  payload       TEXT NOT NULL,                       -- JSON {chatGuid, message, method}
+  scheduled_for INTEGER NOT NULL,                    -- ms
+  schedule      TEXT NOT NULL,                       -- JSON {type: once|recurring, interval, intervalType}
+  status        TEXT NOT NULL DEFAULT 'pending',     -- pending, in-progress, complete, error
+  error         TEXT,
+  sent_at       INTEGER,
+  created       INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS facetime_call (
+  uuid       TEXT PRIMARY KEY,
+  caller     TEXT,
+  is_video   INTEGER NOT NULL DEFAULT 0,
+  status     TEXT NOT NULL,                          -- ringing, answered, declined, ended
+  link       TEXT,
+  created    INTEGER NOT NULL,
+  updated    INTEGER NOT NULL
+);
+`;
+
+export function openDb(path) {
+  const db = new Database(path);
+  db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
+  db.pragma("busy_timeout = 5000");
+  db.exec(SCHEMA);
+  return db;
+}

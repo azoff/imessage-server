@@ -1,0 +1,199 @@
+// Chats, handles and messages in the shapes the BlueBubbles client parses
+// (database/io/{chat,message,handle,attachment}.dart, app 2.1.6).
+import { createHash } from "node:crypto";
+
+/** tel:/mailto: URIs and loose numbers to E.164 / lowercased email. */
+export function normalizeAddress(raw) {
+  let a = String(raw ?? "").trim();
+  a = a.replace(/^(tel:|mailto:)/i, "");
+  if (a.includes("@")) return a.toLowerCase();
+  const digits = a.replace(/[^\d+]/g, "");
+  if (digits.startsWith("+")) return digits;
+  if (digits.length === 10) return "+1" + digits;
+  if (digits.length === 11 && digits.startsWith("1")) return "+" + digits;
+  return digits || a;
+}
+
+/** The engine's form of an address: tel:/mailto: URIs, as rustpush expects. */
+export function toUri(address) {
+  return address.includes("@") ? `mailto:${address}` : `tel:${address}`;
+}
+
+export const STYLE_DM = 45;
+export const STYLE_GROUP = 43;
+
+export class Model {
+  constructor(db) {
+    this.db = db;
+    this.myHandles = []; // normalized; set from the engine's status
+    this.q = {
+      handleByAddr: db.prepare("SELECT * FROM handle WHERE address = ?"),
+      handleById: db.prepare("SELECT * FROM handle WHERE rowid = ?"),
+      insHandle: db.prepare("INSERT INTO handle (address) VALUES (?) ON CONFLICT(address) DO NOTHING"),
+      chatByGuid: db.prepare("SELECT * FROM chat WHERE guid = ?"),
+      chatByGroupId: db.prepare("SELECT * FROM chat WHERE group_id = ?"),
+      chatById: db.prepare("SELECT * FROM chat WHERE rowid = ?"),
+      chatParticipants: db.prepare(
+        "SELECT h.* FROM handle h JOIN chat_handle ch ON ch.handle_rowid = h.rowid WHERE ch.chat_rowid = ? ORDER BY h.address"),
+      insChat: db.prepare(
+        "INSERT INTO chat (guid, identifier, group_id, display_name, style, my_handle) VALUES (?, ?, ?, ?, ?, ?)"),
+      linkHandle: db.prepare("INSERT OR IGNORE INTO chat_handle (chat_rowid, handle_rowid) VALUES (?, ?)"),
+      unlinkHandle: db.prepare("DELETE FROM chat_handle WHERE chat_rowid = ? AND handle_rowid = ?"),
+      msgByGuid: db.prepare("SELECT * FROM message WHERE guid = ?"),
+      msgById: db.prepare("SELECT * FROM message WHERE rowid = ?"),
+      attsForMsg: db.prepare("SELECT * FROM attachment WHERE message_rowid = ? ORDER BY rowid"),
+      lastMsg: db.prepare("SELECT * FROM message WHERE chat_rowid = ? ORDER BY date_created DESC LIMIT 1"),
+    };
+  }
+
+  isMine(address) {
+    return this.myHandles.includes(normalizeAddress(address));
+  }
+
+  handle(address) {
+    const a = normalizeAddress(address);
+    this.q.insHandle.run(a);
+    return this.q.handleByAddr.get(a);
+  }
+
+  /**
+   * The chat a message belongs to, created on first sight. One-to-one chats are
+   * keyed by the other address; groups by Apple's group id (sender_guid), or,
+   * without one, by a hash of the other participants.
+   */
+  resolveChat({ participants = [], groupId = null, groupName = null, sender = null }) {
+    const all = [...new Set(participants.map(normalizeAddress).filter(Boolean))];
+    const others = all.filter((a) => !this.isMine(a));
+    const mine = all.find((a) => this.isMine(a)) ?? (sender && this.isMine(sender) ? normalizeAddress(sender) : null)
+      ?? this.myHandles[0] ?? null;
+    // A known group stays that group even if it has shrunk to one other member.
+    const known = groupId ? this.q.chatByGroupId.get(groupId) : null;
+    if (known || others.length > 1) {
+      const id = groupId || "chat" + createHash("sha256").update(others.sort().join(",")).digest("hex").slice(0, 16);
+      let chat = known || this.q.chatByGuid.get(`iMessage;+;${id}`);
+      if (!chat) {
+        const info = this.q.insChat.run(`iMessage;+;${id}`, id, groupId, groupName, STYLE_GROUP, mine);
+        chat = this.q.chatById.get(info.lastInsertRowid);
+      }
+      for (const a of others) this.q.linkHandle.run(chat.rowid, this.handle(a).rowid);
+      return { chat };
+    }
+    // One-to-one; a chat with only our own handles is the self-chat, keyed by that handle.
+    const other = others[0] ?? mine;
+    if (!other) throw new Error("message with no participants");
+    const guid = `iMessage;-;${other}`;
+    let chat = this.q.chatByGuid.get(guid);
+    if (!chat) {
+      const info = this.q.insChat.run(guid, other, null, null, STYLE_DM, mine);
+      chat = this.q.chatById.get(info.lastInsertRowid);
+      this.q.linkHandle.run(chat.rowid, this.handle(other).rowid);
+    }
+    return { chat };
+  }
+
+  /** Participants to address a send to, including our own sending handle (rustpush wants the whole conversation). */
+  sendTarget(chat) {
+    const others = this.q.chatParticipants.all(chat.rowid).map((h) => h.address);
+    const me = chat.my_handle && this.isMine(chat.my_handle) ? chat.my_handle : this.myHandles[0];
+    if (!me) throw new Error("no own handle yet: the engine is not signed in");
+    const participants = [...new Set([...others, me])].map(toUri);
+    return { participants, sender: toUri(me), groupId: chat.group_id, groupName: chat.display_name };
+  }
+
+  // ── Serializers ──────────────────────────────────────────────────────────
+
+  handleJson(h) {
+    if (!h) return null;
+    return {
+      originalROWID: h.rowid,
+      address: h.address,
+      service: h.service,
+      country: h.address.startsWith("+1") ? "us" : null,
+      uncanonicalizedId: null,
+    };
+  }
+
+  chatJson(chat, { withLastMessage = false, withParticipants = true } = {}) {
+    const json = {
+      originalROWID: chat.rowid,
+      guid: chat.guid,
+      chatIdentifier: chat.identifier,
+      style: chat.style,
+      displayName: chat.display_name ?? "",
+      isArchived: !!chat.is_archived,
+      isFiltered: false,
+      groupId: chat.group_id ?? "",
+      lastAddressedHandle: chat.my_handle ?? null,
+      properties: null,
+    };
+    if (withParticipants) json.participants = this.q.chatParticipants.all(chat.rowid).map((h) => this.handleJson(h));
+    if (withLastMessage) {
+      const m = this.q.lastMsg.get(chat.rowid);
+      json.lastMessage = m ? this.messageJson(m, { withChats: false }) : null;
+    }
+    return json;
+  }
+
+  attachmentJson(a) {
+    return {
+      originalROWID: a.rowid,
+      guid: a.guid,
+      uti: a.uti ?? "public.data",
+      mimeType: a.mime_type,
+      transferName: a.transfer_name,
+      totalBytes: a.total_bytes,
+      isOutgoing: !!a.is_outgoing,
+      hideAttachment: false,
+      isSticker: false,
+      height: 0,
+      width: 0,
+      hasLivePhoto: false,
+      metadata: null,
+    };
+  }
+
+  messageJson(m, { withChats = true, withHandle = true, withAttachments = true, tempGuid } = {}) {
+    const handle = m.handle_rowid ? this.q.handleById.get(m.handle_rowid) : null;
+    const atts = withAttachments ? this.q.attsForMsg.all(m.rowid) : [];
+    const json = {
+      originalROWID: m.rowid,
+      guid: m.guid,
+      text: m.text,
+      subject: m.subject,
+      handleId: handle ? handle.rowid : 0,
+      otherHandle: 0,
+      isFromMe: !!m.is_from_me,
+      dateCreated: m.date_created,
+      dateDelivered: m.date_delivered,
+      dateRead: m.date_read,
+      dateEdited: m.date_edited,
+      dateRetracted: null,
+      isDelivered: !!m.date_delivered || !!m.is_from_me,
+      isArchived: false,
+      itemType: m.item_type,
+      groupTitle: m.group_title,
+      groupActionType: m.group_action,
+      balloonBundleId: null,
+      associatedMessageGuid: m.associated_guid,
+      associatedMessagePart: null,
+      associatedMessageType: m.associated_type,
+      associatedMessageEmoji: m.associated_emoji,
+      expressiveSendStyleId: m.effect,
+      threadOriginatorGuid: m.thread_guid,
+      threadOriginatorPart: m.thread_part,
+      hasAttachments: atts.length > 0,
+      attachments: atts.map((a) => this.attachmentJson(a)),
+      messageSummaryInfo: m.summary_info ? JSON.parse(m.summary_info) : null,
+      attributedBody: null,
+      payloadData: null,
+      error: m.error,
+      wasDeliveredQuietly: false,
+      didNotifyRecipient: false,
+      hasDdResults: false,
+    };
+    if (withHandle) json.handle = this.handleJson(handle);
+    if (withChats) json.chats = [this.chatJson(this.q.chatById.get(m.chat_rowid), { withParticipants: true })];
+    if (tempGuid) json.tempGuid = tempGuid;
+    return json;
+  }
+}
