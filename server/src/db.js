@@ -67,6 +67,17 @@ CREATE TABLE IF NOT EXISTS attachment (
   ck_record     TEXT                                 -- Messages in iCloud record: fetched on first download
 );
 CREATE INDEX IF NOT EXISTS attachment_message ON attachment(message_rowid);
+CREATE TABLE IF NOT EXISTS contact (               -- uploaded by the phone app, read by desktop clients
+  id           INTEGER PRIMARY KEY,
+  external_id  TEXT UNIQUE,                        -- "<android id>:<contact id>", from the uploader
+  first_name   TEXT,
+  last_name    TEXT,
+  display_name TEXT,
+  phones       TEXT NOT NULL DEFAULT '[]',         -- JSON [address]
+  emails       TEXT NOT NULL DEFAULT '[]',
+  avatar       TEXT,                               -- base64
+  updated      INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS server_setting (        -- small preferences, e.g. the alias new chats send from
   key   TEXT PRIMARY KEY,
   value TEXT

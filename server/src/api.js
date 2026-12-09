@@ -419,11 +419,69 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   r.get("/icloud/findmy/friends", wrap(async (req, res) => ok(res, (await engine.get("/findmy/friends")).friends)));
   r.post("/icloud/findmy/friends/refresh", wrap(async (req, res) => ok(res, (await engine.post("/findmy/friends/refresh")).friends)));
 
-  // ── Contacts: none on the server; the client uses the phone's own. ───────
-  r.get("/contact", (req, res) => ok(res, []));
-  r.post("/contact/query", (req, res) => ok(res, []));
-  // The app offers to upload the phone's contacts; nothing here uses them, so accept and drop them.
-  r.post("/contact", (req, res) => ok(res, []));
+  // ── Contacts: the Android app uploads its address book (Settings > Contacts > upload, or
+  // automatically), and desktop clients, which have none of their own, read it back. ──────────
+  const addrList = (v) => [...new Set((Array.isArray(v) ? v : []).map((e) => String(e && typeof e === "object" ? e.address ?? "" : e ?? "").trim()).filter(Boolean))];
+  const str = (v) => (v == null || v === "" ? null : String(v));
+  const contactJson = (c, avatar) => {
+    const out = {
+      id: c.id, externalId: c.external_id, sourceType: "db",
+      firstName: c.first_name, lastName: c.last_name, displayName: c.display_name,
+      phoneNumbers: JSON.parse(c.phones).map((address) => ({ address, label: null })),
+      emails: JSON.parse(c.emails).map((address) => ({ address, label: null })),
+    };
+    if (avatar) out.avatar = c.avatar ?? "";
+    return out;
+  };
+  const cq = {
+    page: db.prepare("SELECT * FROM contact ORDER BY id LIMIT ? OFFSET ?"),
+    all: db.prepare("SELECT * FROM contact"),
+    byExt: db.prepare("SELECT id FROM contact WHERE external_id = ?").pluck(),
+    ins: db.prepare(`INSERT INTO contact (external_id, first_name, last_name, display_name, phones, emails, avatar, updated)
+      VALUES (@external_id, @first_name, @last_name, @display_name, @phones, @emails, @avatar, @updated)`),
+    upd: db.prepare(`UPDATE contact SET external_id = COALESCE(@external_id, external_id), first_name = @first_name,
+      last_name = @last_name, display_name = @display_name, phones = @phones, emails = @emails,
+      avatar = COALESCE(@avatar, avatar), updated = @updated WHERE id = @id`),
+    del: db.prepare("DELETE FROM contact WHERE id = ?"),
+  };
+  const contactRow = (c) => ({
+    external_id: str(c.externalId), first_name: str(c.firstName), last_name: str(c.lastName),
+    display_name: str(c.displayName), phones: JSON.stringify(addrList(c.phoneNumbers)),
+    emails: JSON.stringify(addrList(c.emails)), avatar: str(c.avatar), updated: Date.now(),
+  });
+  const bodyList = (req) => (Array.isArray(req.body) ? req.body : Array.isArray(req.body?.contacts) ? req.body.contacts : []);
+
+  r.get("/contact", (req, res) => {
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 1000, 1), 1000);
+    const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
+    const avatar = String(req.query.extraProperties ?? "").includes("avatar");
+    ok(res, cq.page.all(limit, offset).map((c) => contactJson(c, avatar)));
+  });
+  r.post("/contact/query", (req, res) => {
+    const want = new Set((req.body?.addresses ?? []).map(normalizeAddress).filter(Boolean));
+    ok(res, cq.all.all().filter((c) => [...JSON.parse(c.phones), ...JSON.parse(c.emails)]
+      .some((a) => want.has(normalizeAddress(a)))).map((c) => contactJson(c, true)));
+  });
+  // Create; one whose externalId is already here updates it instead (a re-upload after a lost reply).
+  r.post("/contact", (req, res) => {
+    const n = db.transaction((list) => {
+      for (const c of list) {
+        const row = contactRow(c);
+        const id = row.external_id ? cq.byExt.get(row.external_id) : null;
+        if (id) cq.upd.run({ ...row, id }); else cq.ins.run(row);
+      }
+      return list.length;
+    })(bodyList(req));
+    ok(res, { count: n });
+  });
+  r.put("/contact", (req, res) => {
+    const n = db.transaction((list) => list.filter((c) => c.id != null && cq.upd.run({ ...contactRow(c), id: c.id }).changes).length)(bodyList(req));
+    ok(res, { count: n });
+  });
+  r.delete("/contact", (req, res) => {
+    const n = db.transaction((list) => list.filter((c) => cq.del.run(c && typeof c === "object" ? c.id : c).changes).length)(bodyList(req));
+    ok(res, { count: n });
+  });
 
   // ── Setup (imessage-server only; driven by /setup and phone-setup) ───────
   r.get("/setup/status", wrap(async (req, res) => ok(res, await engine.refreshStatus())));

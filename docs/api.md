@@ -100,6 +100,20 @@ All under `/api/v1` unless noted.
 | GET | `/handle/:address` | |
 | GET | `/handle/availability/imessage`, `/handle/availability/facetime` | `?address=`: is it reachable on iMessage / FaceTime |
 
+### Contacts
+
+The server has no address book of its own. The Android app uploads the phone's
+(Settings > Contacts: upload, or automatically), and desktop clients, which have
+none, read it back.
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/contact` | `?limit=&offset=` (at most 1000), `extraProperties=avatar` |
+| POST | `/contact/query` | `{ addresses }`: the contacts holding any of them |
+| POST | `/contact` | `[contact]`: create; an `externalId` already stored updates it |
+| PUT | `/contact` | `[contact with id]`: update |
+| DELETE | `/contact` | `[{ id }]` |
+
 ### iCloud account
 
 | Method | Path | Notes |

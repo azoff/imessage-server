@@ -90,7 +90,9 @@ if (env("LOG_REQUESTS", "1") !== "0") {
     next();
   });
 }
-app.use(express.json({ limit: "2mb" }));
+// Contact uploads carry a whole address book; everything else stays small.
+const bigJson = express.json({ limit: "25mb" }), smallJson = express.json({ limit: "2mb" });
+app.use((req, res, next) => (req.path.startsWith("/api/v1/contact") ? bigJson : smallJson)(req, res, next));
 app.use(express.urlencoded({ extended: false }));
 app.use(guard);
 

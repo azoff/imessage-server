@@ -331,6 +331,31 @@ test("history: a group stays a group, even with one other member, and a group id
   assert.equal(normalizeAddress("tel:(555) 555-0123"), "+15555550123");
 });
 
+test("contacts: the phone's upload is what a desktop client reads back", async () => {
+  const dev = "abc123";
+  const book = [
+    { externalId: `${dev}:1`, displayName: "Ann Example", firstName: "Ann", lastName: "Example", phoneNumbers: ["+15550001111"], emails: [] },
+    { externalId: `${dev}:2`, displayName: "Bo Example", firstName: "Bo", lastName: null, phoneNumbers: [], emails: ["bo@example.com"] },
+  ];
+  assert.equal((await post("/api/v1/contact", book)).status, 200);
+  let all = (await (await get("/api/v1/contact?limit=1000&offset=0&extraProperties=avatar")).json()).data;
+  assert.equal(all.length, 2);
+  const ann = all.find((c) => c.externalId === `${dev}:1`);
+  assert.deepEqual(ann.phoneNumbers, [{ address: "+15550001111", label: null }]);
+  assert.equal(ann.sourceType, "db");
+  // The app's v2 sync: update one, delete the other.
+  assert.equal((await post("/api/v1/contact", [{ ...book[0], id: ann.id, displayName: "Ann E." }], "PUT")).status, 200);
+  const bo = all.find((c) => c.externalId === `${dev}:2`);
+  assert.equal((await post("/api/v1/contact", [{ id: bo.id }], "DELETE")).status, 200);
+  all = (await (await get("/api/v1/contact")).json()).data;
+  assert.deepEqual(all.map((c) => c.displayName), ["Ann E."]);
+  const hit = (await (await post("/api/v1/contact/query", { addresses: ["+1 (555) 000-1111"] })).json()).data;
+  assert.equal(hit.length, 1);
+  // Re-uploading the same externalId updates rather than duplicates.
+  await post("/api/v1/contact", [book[0]]);
+  assert.equal((await (await get("/api/v1/contact")).json()).data.length, 1);
+});
+
 test("profile: account info lists our handles; the alias picks the handle new chats send from", async () => {
   const acct = (await (await get("/api/v1/icloud/account")).json()).data;
   assert.equal(acct.login_status_message, "Connected");

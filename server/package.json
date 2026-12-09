@@ -1,6 +1,6 @@
 {
   "name": "imessage-server",
-  "version": "0.4.3",
+  "version": "0.4.4",
   "description": "A BlueBubbles-compatible iMessage server: REST + socket.io in front of a headless OpenBubbles backend",
   "type": "module",
   "main": "src/main.js",
