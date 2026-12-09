@@ -356,6 +356,17 @@ test("contacts: the phone's upload is what a desktop client reads back", async (
   assert.equal((await (await get("/api/v1/contact")).json()).data.length, 1);
 });
 
+test("contacts: the released app's untagged upload replaces, and an unpaged read returns everything", async () => {
+  const book = Array.from({ length: 1205 }, (_, i) => ({ displayName: `Person ${i}`, firstName: "Person", lastName: String(i),
+    phoneNumbers: [`(555) 01${String(i).padStart(2, "0")}-${String(i).padStart(4, "0")}`], emails: [] }));
+  assert.equal((await post("/api/v1/contact", book)).status, 200);
+  assert.equal((await post("/api/v1/contact", book)).status, 200); // uploaded again
+  const all = (await (await get("/api/v1/contact?extraProperties=avatar")).json()).data;
+  assert.equal(all.filter((c) => c.firstName === "Person").length, 1205);
+  const page = (await (await get("/api/v1/contact?limit=1000&offset=0")).json()).data;
+  assert.equal(page.length, 1000);
+});
+
 test("profile: account info lists our handles; the alias picks the handle new chats send from", async () => {
   const acct = (await (await get("/api/v1/icloud/account")).json()).data;
   assert.equal(acct.login_status_message, "Connected");

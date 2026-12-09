@@ -435,6 +435,8 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   };
   const cq = {
     page: db.prepare("SELECT * FROM contact ORDER BY id LIMIT ? OFFSET ?"),
+    allSorted: db.prepare("SELECT * FROM contact ORDER BY id"),
+    delUntagged: db.prepare("DELETE FROM contact WHERE external_id IS NULL"),
     all: db.prepare("SELECT * FROM contact"),
     byExt: db.prepare("SELECT id FROM contact WHERE external_id = ?").pluck(),
     ins: db.prepare(`INSERT INTO contact (external_id, first_name, last_name, display_name, phones, emails, avatar, updated)
@@ -451,10 +453,12 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   });
   const bodyList = (req) => (Array.isArray(req.body) ? req.body : Array.isArray(req.body?.contacts) ? req.body.contacts : []);
 
+  // Paged only when asked: the released app reads everything in one request and stops there.
   r.get("/contact", (req, res) => {
+    const avatar = String(req.query.extraProperties ?? "").includes("avatar");
+    if (req.query.limit == null) return ok(res, cq.allSorted.all().map((c) => contactJson(c, avatar)));
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 1000, 1), 1000);
     const offset = Math.max(parseInt(req.query.offset, 10) || 0, 0);
-    const avatar = String(req.query.extraProperties ?? "").includes("avatar");
     ok(res, cq.page.all(limit, offset).map((c) => contactJson(c, avatar)));
   });
   r.post("/contact/query", (req, res) => {
@@ -463,8 +467,11 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
       .some((a) => want.has(normalizeAddress(a)))).map((c) => contactJson(c, true)));
   });
   // Create; one whose externalId is already here updates it instead (a re-upload after a lost reply).
+  // The released app tags nothing and uploads the whole address book each time: such an upload
+  // replaces the untagged contacts rather than adding a second copy of each.
   r.post("/contact", (req, res) => {
     const n = db.transaction((list) => {
+      if (list.length && list.every((c) => !c?.externalId)) cq.delUntagged.run();
       for (const c of list) {
         const row = contactRow(c);
         const id = row.external_id ? cq.byExt.get(row.external_id) : null;

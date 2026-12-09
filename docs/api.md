@@ -108,9 +108,9 @@ none, read it back.
 
 | Method | Path | Notes |
 |---|---|---|
-| GET | `/contact` | `?limit=&offset=` (at most 1000), `extraProperties=avatar` |
+| GET | `/contact` | Everything; or a page with `?limit=&offset=` (at most 1000). `extraProperties=avatar` |
 | POST | `/contact/query` | `{ addresses }`: the contacts holding any of them |
-| POST | `/contact` | `[contact]`: create; an `externalId` already stored updates it |
+| POST | `/contact` | `[contact]`: create; an `externalId` already stored updates it. An upload with no `externalId`s (the released app) replaces the untagged contacts |
 | PUT | `/contact` | `[contact with id]`: update |
 | DELETE | `/contact` | `[{ id }]` |
 
