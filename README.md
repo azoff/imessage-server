@@ -22,6 +22,15 @@ Android app connecting, and the API's own test suite. Messaging, FaceTime and
 Find My are implemented against the backend's bindings, but haven't had much
 real-world use yet. Issues and fixes welcome.
 
+Not there yet:
+
+- **Phone number re-validation.** Apple periodically wants the number
+  confirmed again. The engine doesn't notice yet; the plan is for it to ask
+  through the server and for phone-setup to answer by itself.
+- **History import.** Only messages received after registration are stored.
+  The backend can read Messages in iCloud, but that needs an iCloud Keychain
+  join from a trusted device.
+
 > [!WARNING]
 > This is unofficial and reverse-engineered. It isn't affiliated with Apple,
 > OpenBubbles or BlueBubbles, and Apple can change or block it at any time.
