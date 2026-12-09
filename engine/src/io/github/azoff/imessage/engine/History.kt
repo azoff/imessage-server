@@ -62,9 +62,24 @@ class History(
     private val attachmentsDir: File,
     private val scope: CoroutineScope,
     private val session: () -> SharedPushStateHandle,
-    private val post: (JSONObject) -> Unit,
+    private val postOnce: (JSONObject) -> Unit,
     private val log: (String) -> Unit,
 ) {
+    /** Delivers one batch, retrying for about five minutes so a server restart doesn't stop the import. */
+    private fun post(body: JSONObject) {
+        var wait = 2_000L
+        for (attempt in 1..10) {
+            try {
+                return postOnce(body)
+            } catch (e: Exception) {
+                if (attempt == 10) throw e
+                log("history batch delivery failed (attempt $attempt): ${e.message}")
+                Thread.sleep(wait)
+                wait = minOf(wait * 2, 60_000L)
+            }
+        }
+    }
+
     private val stateFile get() = File(dataDir, "icloud-import.json")
     private val chatsFile get() = File(dataDir, "icloud-chats.json")
     private val codeFile get() = File(dataDir, "keychain-code")
@@ -124,7 +139,8 @@ class History(
             joinCliqueWithBottle(session(), bottle.escrow, passcode, deviceCode())
         } catch (e: Exception) {
             log("iCloud Keychain join failed: ${e.javaClass.simpleName}")
-            throw HttpError(400, "Apple did not accept that passcode for ${bottle.deviceName} (${e.message})")
+            throw HttpError(400, "Apple didn't accept that passcode for ${bottle.deviceName}. Use the device's current " +
+                "passcode; each wrong try counts against Apple's limit for this device.")
         }
         log("joined iCloud Keychain")
         bottles.forEach { runCatching { it.destroy() } }

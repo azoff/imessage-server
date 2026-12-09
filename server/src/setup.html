@@ -78,6 +78,7 @@
     iCloud Keychain. Apple asks for the passcode of a device that is already in it, such as your iPhone.
     The passcode goes to Apple and isn't stored here.</p>
   <div id="icloudState" class="muted"></div>
+  <div id="icloudErr" class="error"></div>
   <div id="joinBox" hidden>
     <button id="findDevices" class="secondary">Find my devices</button>
     <div id="deviceList"></div>
@@ -142,11 +143,17 @@ async function refresh() {
   } catch (e) { $("err").textContent = e.message; }
 }
 
-async function act(fn) {
-  $("err").textContent = "";
-  try { await fn(); } catch (e) { $("err").textContent = e.message; }
+// One request at a time per button: it's disabled and relabelled until the answer comes back,
+// and errors show next to the form that caused them (errEl), not only in the status box.
+async function act(fn, btn, busyLabel, errEl = $("err")) {
+  $("err").textContent = ""; $("icloudErr").textContent = "";
+  const label = btn?.textContent;
+  if (btn) { btn.disabled = true; if (busyLabel) btn.textContent = busyLabel; }
+  try { await fn(); } catch (e) { errEl.textContent = e.message; }
+  finally { if (btn) { btn.disabled = false; btn.textContent = label; } }
   refresh();
 }
+let poller = null;
 
 $("unlock").onclick = () => act(async () => {
   pw = $("pw").value || pw;
@@ -154,7 +161,7 @@ $("unlock").onclick = () => act(async () => {
   sessionStorage.setItem("bbpw", pw);
   $("auth").hidden = true;
   $("status").hidden = false;
-  setInterval(refresh, 4000);
+  poller ??= setInterval(refresh, 4000);
 });
 $("gateway").onclick = () => act(async () => {
   const out = await api("POST", "/setup/phone/gateway", { mccmnc: $("mccmnc").value.trim() });
@@ -168,7 +175,8 @@ $("loginSubmit").onclick = () => act(async () => {
 });
 $("codeSubmit").onclick = () => act(async () => { await api("POST", "/setup/2fa", { code: $("code").value.trim() }); $("code").value = ""; });
 
-$("findDevices").onclick = () => act(async () => {
+$("findDevices").onclick = (ev) => act(async () => {
+  $("passBox").hidden = true; chosenDevice = null;
   $("deviceList").textContent = "Looking for your devices…";
   const out = await api("GET", "/setup/icloud/devices");
   $("deviceList").textContent = out.devices.length ? "" : "Apple listed no devices that can approve this one.";
@@ -176,16 +184,22 @@ $("findDevices").onclick = () => act(async () => {
     const b = document.createElement("button");
     b.className = "secondary";
     b.textContent = `${d.name} (${d.model}, ${d.passcodeLength}-digit passcode)`;
-    b.onclick = () => { chosenDevice = d.id; $("devname").textContent = d.name; $("passBox").hidden = false; $("devpass").focus(); };
+    b.onclick = () => {
+      chosenDevice = d.id; $("devname").textContent = d.name; $("passBox").hidden = false; $("icloudErr").textContent = "";
+      $("devpass").maxLength = d.passcodeLength || 64; $("devpass").focus();
+    };
     $("deviceList").append(b, document.createElement("br"));
   }
-});
+}, ev.currentTarget, "Looking…", $("icloudErr"));
 $("joinSubmit").onclick = () => act(async () => {
+  if (chosenDevice === null) throw new Error("Pick a device first.");
+  if (!$("devpass").value) throw new Error("Enter that device's passcode.");
   try { await api("POST", "/setup/icloud/join", { device: chosenDevice, passcode: $("devpass").value }); }
   finally { $("devpass").value = ""; }
   $("passBox").hidden = true; $("deviceList").textContent = "";
-});
-$("importStart").onclick = () => act(() => api("POST", "/setup/icloud/import"));
+}, $("joinSubmit"), "Joining… (this takes a few seconds)", $("icloudErr"));
+$("devpass").onkeydown = (e) => { if (e.key === "Enter") $("joinSubmit").click(); };
+$("importStart").onclick = () => act(() => api("POST", "/setup/icloud/import"), $("importStart"), "Starting…", $("icloudErr"));
 
 if (pw) $("unlock").click();
 </script>
