@@ -19,8 +19,10 @@ A header keeps the password out of proxy logs; prefer it when your client can
 set one. socket.io takes the same query parameters or headers on its
 connection request.
 
-Limits per client IP: 600 requests a minute, and 10 wrong passwords in 10
-minutes block the IP for 15 minutes (HTTP 429).
+Limits per client IP (HTTP 429): 6,000 authenticated requests a minute
+(`REQUESTS_PER_MINUTE`; a phone's full sync makes several per chat), 120 a
+minute without the password, and 10 wrong passwords in 10 minutes block the IP
+for 15 minutes.
 
 ## Responses
 

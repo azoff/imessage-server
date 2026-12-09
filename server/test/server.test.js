@@ -359,6 +359,11 @@ test("setup endpoints proxy to the engine", async () => {
   assert.equal((await fetch(`${base}/setup`)).status, 401);
 });
 
+test("a full sync's burst of authenticated requests isn't rate limited", async () => {
+  const res = await Promise.all(Array.from({ length: 700 }, () => get("/api/v1/ping")));
+  assert.ok(res.every((r) => r.status === 200), `got ${[...new Set(res.map((r) => r.status))]}`);
+});
+
 test("repeated wrong passwords get rate limited", async () => {
   let last;
   for (let i = 0; i < 12; i++) last = await get("/api/v1/ping", "wrong-" + i);

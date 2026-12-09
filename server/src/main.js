@@ -55,7 +55,11 @@ function limiter(limit, windowMs) {
     return e.n <= limit;
   };
 }
-const requestLimit = limiter(600, 60_000);      // per IP per minute
+// Clients that know the password (a phone's full sync makes several requests per chat) get a high
+// cap that only stops a runaway; everything else gets a low one. Both count per IP per minute.
+const REQUESTS_PER_MINUTE = Number(env("REQUESTS_PER_MINUTE", "6000"));
+const requestLimit = limiter(REQUESTS_PER_MINUTE, 60_000);
+const anonLimit = limiter(120, 60_000);
 const authFailLimit = limiter(10, 10 * 60_000); // wrong passwords per IP per 10 minutes
 const authFailed = new Map();                   // ip -> blocked-until
 
@@ -64,12 +68,13 @@ const credential = (req) => req.query.guid ?? req.query.password ?? req.get("x-b
 
 function guard(req, res, next) {
   const ip = req.ip;
-  if (!requestLimit(ip)) return fail(res, 429, "Too many requests", "Rate Limited");
   if ((authFailed.get(ip) ?? 0) > Date.now()) return fail(res, 429, "Too many failed logins; try again later", "Rate Limited");
   if (!passwordOk(credential(req))) {
+    if (!anonLimit(ip)) return fail(res, 429, "Too many requests", "Rate Limited");
     if (!authFailLimit(ip)) authFailed.set(ip, Date.now() + 15 * 60_000);
     return fail(res, 401, "You are not authorized to access this resource", "Unauthorized");
   }
+  if (!requestLimit(ip)) return fail(res, 429, "Too many requests", "Rate Limited");
   next();
 }
 
