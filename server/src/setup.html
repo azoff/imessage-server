@@ -88,8 +88,21 @@
       <button id="joinSubmit">Join iCloud Keychain</button>
     </div>
   </div>
-  <button id="importStart" hidden>Import history</button>
-  <p class="muted">Photos and other attachments stay in iCloud until you open them.</p>
+  <div id="importBox" hidden>
+    <label for="histDays">How far back</label>
+    <select id="histDays">
+      <option value="90">3 months</option>
+      <option value="182">6 months</option>
+      <option value="365">1 year</option>
+      <option value="730">2 years</option>
+      <option value="1825">5 years</option>
+      <option value="0">Everything</option>
+    </select>
+    <button id="importStart">Import history</button>
+  </div>
+  <p class="muted">Photos and other attachments stay in iCloud until you open them. Older messages than the
+    chosen window are skipped, and ones imported earlier are removed when the import runs. The window is kept for
+    the next run; the engine's HISTORY_DAYS sets the first one (1 year).</p>
 </section>
 
 <script>
@@ -119,6 +132,11 @@ let chosenDevice = null;
 async function refreshIcloud() {
   const ic = await api("GET", "/setup/icloud");
   const c = ic.counts || {};
+  if (ic.days !== undefined && document.activeElement !== $("histDays") && !$("histDays").dataset.touched) {
+    const v = String(ic.days);
+    if (![...$("histDays").options].some((o) => o.value === v)) $("histDays").add(new Option(`${ic.days} days`, v));
+    $("histDays").value = v;
+  }
   const progress = `${c.chats || 0} chats, ${c.messages || 0} messages, ${c.attachments || 0} attachments`;
   $("icloudState").textContent = !ic.joined ? "Not yet in your iCloud Keychain."
     : ic.running ? `Importing (${ic.phase}): ${progress} so far…`
@@ -126,7 +144,7 @@ async function refreshIcloud() {
     : ic.phase === "complete" ? `Imported: ${progress}${ic.lastRun ? ` (finished ${new Date(ic.lastRun).toLocaleString()})` : ""}.`
     : "In your iCloud Keychain. Ready to import.";
   $("joinBox").hidden = ic.joined;
-  $("importStart").hidden = !ic.joined || ic.running;
+  $("importBox").hidden = !ic.joined || ic.running;
   $("importStart").textContent = ic.phase === "complete" ? "Import again (fetches only what changed)" : "Import history";
 }
 
@@ -199,7 +217,9 @@ $("joinSubmit").onclick = () => act(async () => {
   $("passBox").hidden = true; $("deviceList").textContent = "";
 }, $("joinSubmit"), "Joining… (this takes a few seconds)", $("icloudErr"));
 $("devpass").onkeydown = (e) => { if (e.key === "Enter") $("joinSubmit").click(); };
-$("importStart").onclick = () => act(() => api("POST", "/setup/icloud/import"), $("importStart"), "Starting…", $("icloudErr"));
+$("histDays").onchange = () => { $("histDays").dataset.touched = "1"; };
+$("importStart").onclick = () => act(() => api("POST", "/setup/icloud/import", { days: Number($("histDays").value) }),
+  $("importStart"), "Starting…", $("icloudErr"));
 
 if (pw) $("unlock").click();
 </script>

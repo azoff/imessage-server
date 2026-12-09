@@ -8,6 +8,7 @@ services:
     environment:
       - RELAY_HOST=${RELAY_HOST:?}                    # https://your-registration-relay
       - RELAY_CODE=${RELAY_CODE:?}                    # shown by Validation Relay on the iPhone
+      # - HISTORY_DAYS=365                            # iCloud history import window; 0 = everything
       - IMESSAGE_ENGINE_TOKEN=${IMESSAGE_ENGINE_TOKEN:?}
       - SERVER_EVENTS_URL=http://imessage-server:1235/engine/event
     volumes:

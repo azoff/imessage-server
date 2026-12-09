@@ -413,7 +413,8 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   r.get("/setup/icloud/devices", wrap(async (req, res) => ok(res, await engine.get("/icloud/devices"))));
   r.post("/setup/icloud/join", wrap(async (req, res) =>
     ok(res, await engine.post("/icloud/join", { device: Number(req.body.device), passcode: String(req.body.passcode ?? "") }))));
-  r.post("/setup/icloud/import", wrap(async (req, res) => ok(res, await engine.post("/icloud/import"))));
+  r.post("/setup/icloud/import", wrap(async (req, res) =>
+    ok(res, await engine.post("/icloud/import", req.body?.days === undefined ? {} : { days: Number(req.body.days) }))));
 
   r.use((req, res) => fail(res, 404, `Not supported by this server: ${req.method} ${req.path}`, "Not Found"));
 

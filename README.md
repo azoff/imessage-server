@@ -32,7 +32,9 @@ History from Messages in iCloud (0.2.0) is new: on `/setup`, once signed in,
 the server joins your iCloud Keychain with the passcode of a device already in
 it (your iPhone, say), then imports chats and messages. Attachments stay in
 iCloud until a client opens them. An import can be rerun; it fetches only what
-changed. It needs Messages in iCloud turned on for the Apple ID.
+changed. By default it keeps the last year (`HISTORY_DAYS`, or the choice on
+the setup page): older records are skipped and earlier-imported ones removed.
+It needs Messages in iCloud turned on for the Apple ID.
 
 > [!WARNING]
 > This is unofficial and reverse-engineered. It isn't affiliated with Apple,
@@ -95,6 +97,7 @@ out first.
    | `IMESSAGE_ENGINE_TOKEN` | a second secret, shared by the two containers only |
    | `RELAY_HOST` | your registration relay's https URL |
    | `RELAY_CODE` | the code Validation Relay shows on the iPhone |
+   | `HISTORY_DAYS` | optional: how far back the iCloud history import reaches by default (365; 0 = everything). The setup page can change it per run |
 
 2. `docker compose up -d`, and point your TLS proxy at `imessage-server:1234`.
 3. Register the phone number (below), or skip it at the setup page.

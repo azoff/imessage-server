@@ -74,6 +74,8 @@ class Config(
     val eventsUrl: String = env("SERVER_EVENTS_URL", "http://imessage-server:1235/engine/event"),
     val token: String = env("IMESSAGE_ENGINE_TOKEN"),
     val port: Int = env("PORT", "3021").toInt(),
+    /** How far back the iCloud history import reaches, in days; 0 imports everything. */
+    val historyDays: Int = env("HISTORY_DAYS", "365").toInt(),
 ) {
     /** Written once startSession succeeds; from then on only restoreSession runs, never a new registration. */
     val signedInMarker get() = File(dataDir, "signed-in")
@@ -144,7 +146,7 @@ class Engine(private val cfg: Config) {
     private lateinit var pipeline: EventPipeline
 
     /** Messages in iCloud: keychain join and history import (History.kt). */
-    val history = History(cfg.dataDir, cfg.attachmentsDir, scope, ::live, ::postEvent, ::log)
+    val history = History(cfg.dataDir, cfg.attachmentsDir, scope, ::live, ::postEvent, ::log, cfg.historyDays)
 
     // FaceTime: sessions we handed a join link for, so the browser's request to join is approved.
     private val linkedSessions = ConcurrentHashMap<String, Long>()
@@ -210,6 +212,7 @@ class Engine(private val cfg: Config) {
             handles = getHandles(s)
             log("signed in with ${handles.size} handle(s)")
             set("ready")
+            history.resumeIfUnfinished()
         } catch (e: Throwable) {
             log("session failed: $e")
             set("error", e.message ?: e.javaClass.simpleName)
@@ -674,7 +677,7 @@ class Engine(private val cfg: Config) {
         val list = if (refresh) refreshDevices(live(), phoneClient()) else getDevices(phoneClient())
         // AirTags and other items (their keys come from iCloud Keychain, so none until it's joined).
         val items = runCatching { getBeaconItems(live()) }.onFailure { log("Find My items: ${it.message}") }.getOrDefault(emptyList())
-        return JSONObject().put("devices", JSONArray(list.map(::deviceJson) + items.map(::beaconJson)))
+        return JSONObject().put("devices", JSONArray(list.map(::deviceJson) + items.filter(::isAccessory).map(::beaconJson)))
     }
 
     suspend fun friends(refresh: Boolean): JSONObject {
@@ -725,7 +728,7 @@ fun deviceJson(d: FmDevice): JSONObject = JSONObject()
     .put("deviceDiscoveryId", d.deviceDiscoveryId)
     .put("features", JSONObject(d.features))
     .put("location", d.location?.let(::locationJson) ?: JSONObject.NULL)
-    .put("address", d.location?.address?.let(::addressJson) ?: JSONObject.NULL)
+    .put("address", d.location?.let { l -> l.address?.let(::addressJson) ?: coordinateLabel(l.latitude, l.longitude) } ?: JSONObject.NULL)
 
 /**
  * An AirTag or other Find My accessory, as the app's Items tab reads it: a device with
@@ -736,6 +739,7 @@ fun beaconJson(b: FmBeacon): JSONObject {
     val naming = b.naming
     val report = b.lastReport
     val name = listOf(naming.emoji, naming.name).filter { it.isNotBlank() }.joinToString(" ").ifBlank { b.model }
+        .ifBlank { "Unnamed item" }
     return JSONObject()
         .put("id", b.id)
         .put("name", name)
@@ -750,7 +754,21 @@ fun beaconJson(b: FmBeacon): JSONObject {
                 .put("horizontalAccuracy", it.horizontalAccuracy.toInt()).put("timeStamp", reportTimeMs(it.timestamp))
                 .put("positionType", "crowdsourced")
         } ?: JSONObject.NULL)
+        .put("address", report?.let { coordinateLabel(it.latitude.toDouble(), it.longitude.toDouble()) } ?: JSONObject.NULL)
 }
+
+/**
+ * The app lists a device by its address label and says "No location found" without one. Apple
+ * sends no street address for most devices, and geocoding would mean sending locations to a third
+ * party, so the label is the coordinates; the map pin is exact either way.
+ */
+fun coordinateLabel(lat: Double, lon: Double): JSONObject =
+    JSONObject().put("label", "%.4f, %.4f".format(lat, lon)).put("formattedAddressLines", JSONArray())
+
+/** getBeaconItems also returns the offline-finding beacons of iPhones, Macs, AirPods and the like,
+ *  which the device list already has; the Items tab is for AirTags and other accessories. */
+private val DEVICE_BEACON = Regex("^(iPhone|iPad|iPod|Mac|iMac|Watch|AppleTV|AudioAccessory|AirPods|Beats)", RegexOption.IGNORE_CASE)
+fun isAccessory(b: FmBeacon): Boolean = !DEVICE_BEACON.containsMatchIn(b.model)
 
 /** Report times come as Unix ms, Unix seconds or Apple seconds (since 2001), depending on the source. */
 fun reportTimeMs(t: Long): Long = when {
@@ -873,7 +891,7 @@ fun serve(engine: Engine, cfg: Config): HttpServer {
     route("/icloud/status", "GET") { engine.history.status() }
     route("/icloud/devices", "GET") { engine.history.devices() }
     route("/icloud/join", "POST") { engine.history.join(it.optInt("device", -1), it.optString("passcode")) }
-    route("/icloud/import", "POST") { engine.history.start() }
+    route("/icloud/import", "POST") { engine.history.start(if (it.has("days")) it.getInt("days") else null) }
     route("/icloud/attachment", "POST") { engine.history.attachment(it) }
     server.start()
     return server

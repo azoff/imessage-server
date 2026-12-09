@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS message (
   group_action    INTEGER NOT NULL DEFAULT 0,
   group_title     TEXT,
   summary_info    TEXT,                              -- JSON messageSummaryInfo
-  error           INTEGER NOT NULL DEFAULT 0
+  error           INTEGER NOT NULL DEFAULT 0,
+  imported        INTEGER NOT NULL DEFAULT 0         -- 1: from the iCloud history import
 );
 CREATE INDEX IF NOT EXISTS message_chat_date ON message(chat_rowid, date_created);
 CREATE INDEX IF NOT EXISTS message_updated ON message(date_updated);
@@ -105,5 +106,11 @@ export function openDb(path) {
   // Columns added after 0.1.0.
   const cols = new Set(db.prepare("PRAGMA table_info(attachment)").all().map((c) => c.name));
   if (!cols.has("ck_record")) db.exec("ALTER TABLE attachment ADD COLUMN ck_record TEXT");
+  const mcols = new Set(db.prepare("PRAGMA table_info(message)").all().map((c) => c.name));
+  if (!mcols.has("imported")) {
+    db.exec("ALTER TABLE message ADD COLUMN imported INTEGER NOT NULL DEFAULT 0");
+    // 0.2.0 imported without marking: those rows were stored long after they were sent.
+    db.exec("UPDATE message SET imported = 1 WHERE date_updated - date_created > 86400000");
+  }
   return db;
 }

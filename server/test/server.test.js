@@ -316,6 +316,20 @@ test("history import: stored quietly, idempotent, attachments fetched on first d
   assert.equal(engineCalls.filter((c) => c.path === "/icloud/attachment").length, 1);
 });
 
+test("history window: imported messages older than pruneBefore go, live ones and newer ones stay", async () => {
+  const old = Date.UTC(2020, 0, 1);
+  await event({ type: "history", messages: [{ type: "message", guid: "OLD-1", sender: `tel:${CAROL}`, fromMe: false,
+    participants: [`mailto:${CAROL}`], timestamp: old, text: "ancient", attachments: [] }] });
+  await event({ type: "message", guid: "LIVE-OLDTS", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`],
+    timestamp: old, text: "live but backdated" });
+  assert.equal((await event({ type: "history", pruneBefore: Date.UTC(2023, 0, 1) })).status, 200);
+  const q = async (guid) => (await get(`/api/v1/message/${guid}`)).status;
+  assert.equal(await q("OLD-1"), 404);
+  assert.equal(await q("LIVE-OLDTS"), 200);
+  assert.equal(await q("HIST-1"), 200);
+  assert.equal((await get(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${CAROL}`)}`)).status, 404, "the emptied chat goes too");
+});
+
 test("iCloud setup: a rejected passcode comes back as a 400 with Apple's message", async () => {
   const bad = await post("/api/v1/setup/icloud/join", { device: 0, passcode: "000000" });
   assert.equal(bad.status, 400);

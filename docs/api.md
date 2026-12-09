@@ -123,7 +123,9 @@ Used by `/setup` and the phone-setup app: `GET /setup/status`,
 Message history (Messages in iCloud): `GET /setup/icloud` (joined, import
 phase and counts), `GET /setup/icloud/devices` (trusted devices that can
 approve this one), `POST /setup/icloud/join {device, passcode}`,
-`POST /setup/icloud/import`. Imported messages don't emit socket events or
+`POST /setup/icloud/import {days?}` (the window in days, 0 = everything; it's
+kept for later runs, starting from the engine's `HISTORY_DAYS`, default 365).
+Imported messages older than the window are removed when an import starts. Imported messages don't emit socket events or
 pushes; clients get them on their next sync (they carry a fresh
 `dateUpdated`). An imported attachment's first `GET /attachment/:guid/download`
 fetches it from iCloud, which can take a while for large videos.

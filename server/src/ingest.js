@@ -9,6 +9,8 @@
 //     {attachments: [...]} metadata, or {messages: [...]} message/react/rename
 //     events. Stored without emitting anything: no sockets, no pushes. Clients
 //     pick them up on their next sync (date_updated).
+import fs from "node:fs";
+import path from "node:path";
 import { normalizeAddress } from "./model.js";
 
 const TAPBACKS = new Set(["love", "like", "dislike", "laugh", "emphasize", "question"]);
@@ -24,9 +26,9 @@ export class Ingest {
       insMsg: db.prepare(`INSERT INTO message
         (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
          associated_guid, associated_type, associated_emoji, thread_guid, thread_part, item_type, group_action, group_title,
-         date_delivered, date_read)
+         date_delivered, date_read, imported)
         VALUES (@guid, @chat, @handle, @fromMe, @text, @subject, @effect, @ts, @now,
-         @assocGuid, @assocType, @assocEmoji, @threadGuid, @threadPart, @itemType, @groupAction, @groupTitle, @delivered, @read)
+         @assocGuid, @assocType, @assocEmoji, @threadGuid, @threadPart, @itemType, @groupAction, @groupTitle, @delivered, @read, @imported)
         ON CONFLICT(guid) DO NOTHING`),
       insAtt: db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`),
@@ -87,7 +89,7 @@ export class Ingest {
       ts: ev.timestamp || now, now,
       assocGuid: null, assocType: null, assocEmoji: null,
       threadGuid: ev.replyGuid || null, threadPart: ev.replyGuid ? (ev.replyPart ?? "0:0:0") : null,
-      itemType: 0, groupAction: 0, groupTitle: null, delivered: fromMe ? null : now, read: null,
+      itemType: 0, groupAction: 0, groupTitle: null, delivered: fromMe ? null : now, read: null, imported: 0,
       ...extra,
     });
     return { chat, inserted: info.changes > 0 };
@@ -122,6 +124,7 @@ export class Ingest {
 
   /** A history import batch: stored quietly, idempotent by guid, so a rerun or a retried batch changes nothing. */
   history(ev) {
+    if (ev.pruneBefore) this.prune(ev.pruneBefore);
     for (const a of ev.attachments ?? []) {
       if (!a.guid || !a.record) continue;
       this.q.stageCloudAtt.run({ guid: a.guid, record: a.record, name: a.name || "attachment", mime: a.mime || null,
@@ -130,7 +133,7 @@ export class Ingest {
     for (const m of ev.messages ?? []) {
       if (!m.guid) continue;
       const fromMe = !!m.fromMe;
-      const dates = { delivered: m.deliveredAt || (fromMe ? null : m.timestamp), read: m.readAt || null };
+      const dates = { delivered: m.deliveredAt || (fromMe ? null : m.timestamp), read: m.readAt || null, imported: 1 };
       let extra;
       if (m.type === "message") extra = dates;
       else if (m.type === "react") extra = { ...dates, ...this.reactFields(m) };
@@ -225,6 +228,18 @@ export class Ingest {
 
   sendFailed(ev) {
     if (this.q.setError.run(ev.code || 4, Date.now(), ev.target).changes > 0) this.emitMessage("updated-message", ev.target);
+  }
+
+  /** Drops imported messages sent before `before` (ms), their attachment files, and chats left empty. */
+  prune(before) {
+    const files = this.db.prepare(`SELECT a.path FROM attachment a JOIN message m ON m.rowid = a.message_rowid
+      WHERE m.imported = 1 AND m.date_created < ? AND a.path IS NOT NULL`).all(before);
+    const gone = this.db.prepare("DELETE FROM message WHERE imported = 1 AND date_created < ?").run(before).changes;
+    const chats = this.db.prepare("DELETE FROM chat WHERE NOT EXISTS (SELECT 1 FROM message m WHERE m.chat_rowid = chat.rowid)").run().changes;
+    for (const { path: p } of files) {
+      if (p && p.startsWith(this.attachmentsDir + "/")) fs.rmSync(path.dirname(p), { recursive: true, force: true });
+    }
+    if (gone || chats) console.log(`[ingest] history window: removed ${gone} older message(s) and ${chats} empty chat(s)`);
   }
 
   facetime(ev) {

@@ -7,7 +7,8 @@
 //   GET  /icloud/status                 joined?, import progress
 //   GET  /icloud/devices                the trusted devices whose passcode can join
 //   POST /icloud/join {device,passcode} join the keychain circle
-//   POST /icloud/import                 start (or resume) the import
+//   POST /icloud/import {days?}         start (or resume) the import of the last `days` days
+//                                       (HISTORY_DAYS, default 365; 0 = everything)
 //   POST /icloud/attachment {record,guid,name}  fetch one attachment's file
 //
 // The import posts {type:"history", ...} batches to the server, which stores
@@ -64,6 +65,7 @@ class History(
     private val session: () -> SharedPushStateHandle,
     private val postOnce: (JSONObject) -> Unit,
     private val log: (String) -> Unit,
+    private val defaultDays: Int,
 ) {
     /** Delivers one batch, retrying for about five minutes so a server restart doesn't stop the import. */
     private fun post(body: JSONObject) {
@@ -88,7 +90,8 @@ class History(
     @Volatile private var job: Job? = null
     @Volatile private var phase = "idle"
     @Volatile private var error: String? = null
-    @Volatile private var counts = mutableMapOf("chats" to 0, "attachments" to 0, "messages" to 0, "skipped" to 0)
+    @Volatile private var counts = freshCounts()
+    private fun freshCounts() = mutableMapOf("chats" to 0, "attachments" to 0, "messages" to 0, "skipped" to 0, "older" to 0)
 
     private fun saved(): JSONObject = runCatching { JSONObject(stateFile.readText()) }.getOrDefault(JSONObject())
     private fun save(st: JSONObject) {
@@ -106,6 +109,7 @@ class History(
             .put("running", job?.isActive == true)
             .put("phase", if (job?.isActive == true) phase else if (st.optBoolean("complete")) "complete" else phase)
             .put("counts", JSONObject(counts.toMap()))
+            .put("days", st.optInt("days", defaultDays))
             .put("lastRun", st.optLong("finishedAt").takeIf { it > 0 } ?: JSONObject.NULL)
             .put("error", error ?: JSONObject.NULL)
     }
@@ -148,14 +152,24 @@ class History(
         return status()
     }
 
-    fun start(): JSONObject {
+    /** After a restart, an import that was under way carries on from its cursors. */
+    fun resumeIfUnfinished() {
+        val st = saved()
+        if (st.has("chatToken") && !st.optBoolean("complete")) {
+            log("resuming the unfinished history import")
+            start(null)
+        }
+    }
+
+    fun start(days: Int?): JSONObject {
         if (job?.isActive == true) return JSONObject().put("running", true)
+        require(days == null || days >= 0) { "days is 0 (everything) or more" }
         error = null
-        counts = mutableMapOf("chats" to 0, "attachments" to 0, "messages" to 0, "skipped" to 0)
+        counts = freshCounts()
         job = scope.launch {
             try {
                 if (!joined()) error("join iCloud Keychain first")
-                run()
+                run(days)
             } catch (e: Exception) {
                 error = e.message ?: e.javaClass.simpleName
                 phase = "failed"
@@ -185,10 +199,14 @@ class History(
     private fun token(st: JSONObject, key: String): ByteArray? =
         st.optString(key).ifEmpty { null }?.let { Base64.getDecoder().decode(it) }
 
-    private suspend fun run() {
-        val st = saved().put("complete", false)
+    private suspend fun run(requestedDays: Int?) {
+        val days = requestedDays ?: saved().optInt("days", defaultDays)
+        val st = saved().put("complete", false).put("days", days)
         save(st)
         val chats = loadChats()
+        val cutoff = if (days > 0) System.currentTimeMillis() - days * 86_400_000L else 0L
+        // The server drops imported messages that have fallen outside the window.
+        if (cutoff > 0) post(JSONObject().put("type", "history").put("pruneBefore", cutoff))
 
         phase = "chats"
         pages("chats", { syncCloudChats(session(), it) }, { p -> p.token to p.state }, st, "chatToken") { p ->
@@ -207,7 +225,7 @@ class History(
             val batch = JSONArray()
             p.items.forEach { (record, v) ->
                 val a: Any? = v
-                if (a is CloudAttachment) {
+                if (a is CloudAttachment && (cutoff == 0L || a.meta.createdDate <= 0 || appleTimeToMs(a.meta.createdDate) >= cutoff)) {
                     val m = a.meta
                     batch.put(JSONObject().put("guid", m.guid).put("record", record)
                         .put("name", File(m.transferName ?: m.filename ?: "attachment").name)
@@ -225,8 +243,12 @@ class History(
             p.items.forEach { (_, v) ->
                 val m: Any? = v
                 if (m is CloudMessage) {
-                    val ev = runCatching { messageEvent(m, chats) }.getOrNull()
-                    if (ev != null) batch.put(ev) else counts["skipped"] = counts.getValue("skipped") + 1
+                    if (cutoff > 0 && appleTimeToMs(m.time) < cutoff) {
+                        counts["older"] = counts.getValue("older") + 1
+                    } else {
+                        val ev = runCatching { messageEvent(m, chats) }.getOrNull()
+                        if (ev != null) batch.put(ev) else counts["skipped"] = counts.getValue("skipped") + 1
+                    }
                 }
             }
             for (chunk in batch.chunks()) post(JSONObject().put("type", "history").put("messages", chunk))
@@ -236,7 +258,7 @@ class History(
         save(st.put("complete", true).put("finishedAt", System.currentTimeMillis()))
         phase = "complete"
         log("history import complete: ${counts["chats"]} chat(s), ${counts["messages"]} message(s), " +
-            "${counts["attachments"]} attachment(s), ${counts["skipped"]} skipped")
+            "${counts["attachments"]} attachment(s), ${counts["skipped"]} skipped, ${counts["older"]} older than $days day(s)")
     }
 
     /** Pages one zone from its saved cursor to the end, saving the cursor after each page is delivered. */
