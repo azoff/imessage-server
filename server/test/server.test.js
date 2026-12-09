@@ -331,6 +331,21 @@ test("history: a group stays a group, even with one other member, and a group id
   assert.equal(normalizeAddress("tel:(555) 555-0123"), "+15555550123");
 });
 
+test("profile: account info lists our handles; the alias picks the handle new chats send from", async () => {
+  const acct = (await (await get("/api/v1/icloud/account")).json()).data;
+  assert.equal(acct.login_status_message, "Connected");
+  assert.ok(acct.vetted_aliases.length >= 1 && acct.vetted_aliases.every((a) => a.Status === 3));
+  assert.ok(acct.vetted_aliases.some((a) => a.Alias === acct.active_alias));
+  const contact = await get("/api/v1/icloud/contact");
+  assert.equal(contact.status, 200);
+  const bad = await post("/api/v1/icloud/account/alias", { alias: "someone-else@example.com" });
+  assert.equal(bad.status, 400);
+  const pick = acct.vetted_aliases[acct.vetted_aliases.length - 1].Alias;
+  assert.equal((await post("/api/v1/icloud/account/alias", { alias: pick })).status, 200);
+  assert.equal((await (await get("/api/v1/icloud/account")).json()).data.active_alias, pick);
+  await post("/api/v1/icloud/account/alias", { alias: acct.active_alias }); // put it back for later tests
+});
+
 test("history: a group with no other known member isn't the self-chat; renames never name a one-to-one chat", async () => {
   const GID = "11111111-2222-4333-8444-555555555555";
   await event({ type: "history", messages: [

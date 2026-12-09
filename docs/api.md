@@ -100,6 +100,14 @@ All under `/api/v1` unless noted.
 | GET | `/handle/:address` | |
 | GET | `/handle/availability/imessage`, `/handle/availability/facetime` | `?address=`: is it reachable on iMessage / FaceTime |
 
+### iCloud account
+
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/icloud/account` | The app's profile page: own handles as `vetted_aliases`, connection status, `active_alias` |
+| GET | `/icloud/contact` | `{}`: the account's own contact card isn't available |
+| POST | `/icloud/account/alias` | `{ alias }`: one of the account's handles, used for new chats |
+
 ### FaceTime
 
 | Method | Path | Notes |

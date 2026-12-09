@@ -29,6 +29,8 @@ export class Model {
     this.db = db;
     this.myHandles = []; // normalized; set from the engine's status
     this.q = {
+      getSetting: db.prepare("SELECT value FROM server_setting WHERE key = ?").pluck(),
+      putSetting: db.prepare("INSERT INTO server_setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
       handleByAddr: db.prepare("SELECT * FROM handle WHERE address = ?"),
       handleById: db.prepare("SELECT * FROM handle WHERE rowid = ?"),
       insHandle: db.prepare("INSERT INTO handle (address) VALUES (?) ON CONFLICT(address) DO NOTHING"),
@@ -46,6 +48,12 @@ export class Model {
       attsForMsg: db.prepare("SELECT * FROM attachment WHERE message_rowid = ? ORDER BY rowid"),
       lastMsg: db.prepare("SELECT * FROM message WHERE chat_rowid = ? ORDER BY date_created DESC LIMIT 1"),
     };
+  }
+
+  /** The handle new chats send from: the alias chosen in the app's profile page, else the first. */
+  defaultHandle() {
+    const chosen = this.q.getSetting.get("active_alias");
+    return chosen && this.isMine(chosen) ? normalizeAddress(chosen) : this.myHandles[0] ?? null;
   }
 
   isMine(address) {
@@ -67,7 +75,7 @@ export class Model {
     const all = [...new Set(participants.map(normalizeAddress).filter(Boolean))];
     const others = all.filter((a) => !this.isMine(a));
     const mine = all.find((a) => this.isMine(a)) ?? (sender && this.isMine(sender) ? normalizeAddress(sender) : null)
-      ?? this.myHandles[0] ?? null;
+      ?? this.defaultHandle();
     // A known group stays that group even if it has shrunk to one other member. A message marked as a
     // group's (history) stays in that group even when no other member is known: never the self-chat.
     const known = groupId ? this.q.chatByGroupId.get(groupId) : null;
@@ -99,7 +107,7 @@ export class Model {
   /** Participants to address a send to, including our own sending handle (rustpush wants the whole conversation). */
   sendTarget(chat) {
     const others = this.q.chatParticipants.all(chat.rowid).map((h) => h.address);
-    const me = chat.my_handle && this.isMine(chat.my_handle) ? chat.my_handle : this.myHandles[0];
+    const me = chat.my_handle && this.isMine(chat.my_handle) ? chat.my_handle : this.defaultHandle();
     if (!me) throw new Error("no own handle yet: the engine is not signed in");
     const participants = [...new Set([...others, me])].map(toUri);
     return { participants, sender: toUri(me), groupId: chat.group_id, groupName: chat.display_name };

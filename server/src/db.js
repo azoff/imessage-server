@@ -67,6 +67,10 @@ CREATE TABLE IF NOT EXISTS attachment (
   ck_record     TEXT                                 -- Messages in iCloud record: fetched on first download
 );
 CREATE INDEX IF NOT EXISTS attachment_message ON attachment(message_rowid);
+CREATE TABLE IF NOT EXISTS server_setting (        -- small preferences, e.g. the alias new chats send from
+  key   TEXT PRIMARY KEY,
+  value TEXT
+);
 CREATE TABLE IF NOT EXISTS cloud_attachment (      -- history import: metadata, until its message arrives
   guid        TEXT PRIMARY KEY,
   ck_record   TEXT NOT NULL,

@@ -390,6 +390,30 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   }));
 
   // ── Find My ──────────────────────────────────────────────────────────────
+  // ── iCloud account (the app's Settings > Profile page) ─────────────────
+  r.get("/icloud/account", wrap(async (req, res) => {
+    const st = await engine.refreshStatus();
+    const handles = (st.handles ?? []).map(normalizeAddress).filter(Boolean);
+    const email = handles.find((h) => h.includes("@"));
+    ok(res, {
+      account_name: "iMessage",
+      apple_id: email ?? handles[0] ?? "",
+      login_status_message: st.state === "ready" ? "Connected" : "Disconnected",
+      sms_forwarding_enabled: false, // SMS stays on the phone
+      sms_forwarding_capable: false,
+      vetted_aliases: handles.map((h) => ({ Alias: h, Status: 3 })), // 3: in use
+      active_alias: model.defaultHandle(),
+    });
+  }));
+  // The account's own contact card (name and photo) isn't something this server has.
+  r.get("/icloud/contact", (req, res) => ok(res, {}));
+  r.post("/icloud/account/alias", (req, res) => {
+    const alias = normalizeAddress(req.body?.alias);
+    if (!alias || !model.isMine(alias)) return fail(res, 400, "That alias isn't one of this account's handles", "Validation Error");
+    model.q.putSetting.run("active_alias", alias);
+    ok(res, { active_alias: alias });
+  });
+
   r.get("/icloud/findmy/devices", wrap(async (req, res) => ok(res, (await engine.get("/findmy/devices")).devices)));
   r.post("/icloud/findmy/devices/refresh", wrap(async (req, res) => ok(res, (await engine.post("/findmy/devices/refresh")).devices)));
   r.get("/icloud/findmy/friends", wrap(async (req, res) => ok(res, (await engine.get("/findmy/friends")).friends)));
