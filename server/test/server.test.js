@@ -46,6 +46,13 @@ function fakeEngine() {
         case "/validate": return reply({ valid: json.targets });
         case "/findmy/devices": return reply({ devices: [{ id: "d1", name: "iPad" }] });
         case "/phone/gateway": return reply({ gateway: "28818773", request: "REG-REQ?v=3;t=ABC;r=1;" });
+        case "/icloud/attachment": {
+          const dir = path.join(tmp, "att", json.guid);
+          fs.mkdirSync(dir, { recursive: true });
+          fs.writeFileSync(path.join(dir, json.name), `cloud:${json.record}`);
+          return reply({ path: path.join(dir, json.name), size: 6 + json.record.length });
+        }
+        case "/icloud/join": return json.passcode === "123456" ? reply({ joined: true }) : reply({ error: "Apple did not accept that passcode" }, 400);
         default: return reply({ ok: true });
       }
     });
@@ -273,6 +280,47 @@ test("attachments download only from the attachments dir", async () => {
   assert.equal(dl.status, 200);
   assert.equal(await dl.text(), "jpegbytes");
   assert.equal((await get("/api/v1/attachment/ATT-EVIL/download")).status, 404);
+});
+
+test("history import: stored quietly, idempotent, attachments fetched on first download", async () => {
+  const before = received.length;
+  const ts = Date.UTC(2024, 0, 2);
+  const batch = { type: "history", messages: [
+    { type: "message", guid: "HIST-1", history: true, sender: `tel:${BOB}`, fromMe: false, participants: [`tel:${BOB}`],
+      timestamp: ts, text: "from last year", attachments: [{ guid: "at_0_HIST" }] },
+    { type: "message", guid: "HIST-2", history: true, sender: `mailto:${ME_EMAIL}`, fromMe: true, participants: [`tel:${BOB}`],
+      timestamp: ts + 1000, text: "reply from me", attachments: [] },
+    { type: "react", guid: "HIST-3", history: true, sender: `tel:${BOB}`, fromMe: false, participants: [`tel:${BOB}`],
+      timestamp: ts + 2000, target: "HIST-2", targetPart: 0, reaction: "laugh", enable: true },
+  ] };
+  assert.equal((await event({ type: "history", attachments: [{ guid: "at_0_HIST", record: "REC1", name: "IMG_1.HEIC",
+    mime: "image/heic", uti: "public.heic", size: 1234, outgoing: false }] })).status, 200);
+  assert.equal((await event(batch)).status, 200);
+  assert.equal((await event(batch)).status, 200); // a retried batch changes nothing
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(received.slice(before).filter((e) => e.name === "new-message").length, 0, "history must not notify");
+
+  const q = await (await post("/api/v1/message/query", { chatGuid: `iMessage;-;${BOB}`, with: ["attachment"], sort: "ASC", limit: 50 })).json();
+  const hist = q.data.filter((m) => m.guid.startsWith("HIST-"));
+  assert.equal(hist.length, 3);
+  assert.equal(hist[0].dateCreated, ts);
+  assert.equal(hist[0].attachments[0].guid, "at_0_HIST");
+  assert.equal(hist[1].isFromMe, true);
+  assert.equal(hist[2].associatedMessageType, "laugh");
+
+  const dl = await get("/api/v1/attachment/at_0_HIST/download");
+  assert.equal(dl.status, 200);
+  assert.equal(await dl.text(), "cloud:REC1");
+  assert.equal(engineCalls.filter((c) => c.path === "/icloud/attachment").length, 1);
+  await get("/api/v1/attachment/at_0_HIST/download"); // now on disk: no second fetch
+  assert.equal(engineCalls.filter((c) => c.path === "/icloud/attachment").length, 1);
+});
+
+test("iCloud setup: a rejected passcode comes back as a 400 with Apple's message", async () => {
+  const bad = await post("/api/v1/setup/icloud/join", { device: 0, passcode: "000000" });
+  assert.equal(bad.status, 400);
+  assert.match((await bad.json()).error.message, /passcode/);
+  assert.equal((await post("/api/v1/setup/icloud/join", { device: 0, passcode: "123456" })).status, 200);
 });
 
 test("setup endpoints proxy to the engine", async () => {

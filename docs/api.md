@@ -120,6 +120,14 @@ Used by `/setup` and the phone-setup app: `GET /setup/status`,
 `POST /setup/phone/skip`, `POST /setup/login {username, password}`,
 `POST /setup/2fa {code}`.
 
+Message history (Messages in iCloud): `GET /setup/icloud` (joined, import
+phase and counts), `GET /setup/icloud/devices` (trusted devices that can
+approve this one), `POST /setup/icloud/join {device, passcode}`,
+`POST /setup/icloud/import`. Imported messages don't emit socket events or
+pushes; clients get them on their next sync (they carry a fresh
+`dateUpdated`). An imported attachment's first `GET /attachment/:guid/download`
+fetches it from iCloud, which can take a while for large videos.
+
 ## socket.io events
 
 Connect to the server's root with the password (see Auth). Events go to every

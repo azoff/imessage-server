@@ -1,0 +1,329 @@
+// Message history from Messages in iCloud. It's end-to-end encrypted: the
+// device first joins the account's iCloud Keychain circle ("clique") with one
+// trusted device's escrow bottle and that device's passcode, then pages through
+// the account's CloudKit chat, attachment and message zones, as the OpenBubbles
+// app's iCloud sync does (backend sync/CloudSync, app sync/CliqueJoin).
+//
+//   GET  /icloud/status                 joined?, import progress
+//   GET  /icloud/devices                the trusted devices whose passcode can join
+//   POST /icloud/join {device,passcode} join the keychain circle
+//   POST /icloud/import                 start (or resume) the import
+//   POST /icloud/attachment {record,guid,name}  fetch one attachment's file
+//
+// The import posts {type:"history", ...} batches to the server, which stores
+// them without notifying anyone. Its cursors live in the session dir, so a
+// restart resumes and a rerun only fetches what changed. Attachments arrive as
+// metadata; their files are fetched the first time a client opens them.
+//
+// Never logged: the passcode, this device's keychain code, message content.
+package io.github.azoff.imessage.engine
+
+import com.localob.messaging.backend.rust.*
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.nio.file.Files
+import java.nio.file.attribute.PosixFilePermissions
+import java.security.SecureRandom
+import java.util.Base64
+
+private const val APPLE_EPOCH_MS = 978_307_200_000L
+private const val PAGE_COMPLETE = 3
+private const val FLAG_FROM_ME = 4L
+private const val BATCH = 200
+private val UUID_RE = Regex("[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+
+/** Apple's CloudKit message times are nanoseconds since 2001-01-01; old records use seconds. */
+fun appleTimeToMs(t: Long): Long = when {
+    t <= 0 -> 0
+    t < 10_000_000_000L -> APPLE_EPOCH_MS + t * 1000
+    else -> APPLE_EPOCH_MS + t / 1_000_000
+}
+
+/** BlueBubbles' tapback names for Apple's associated message types 2000-2006 (3000-3006 remove them). */
+fun tapbackName(type: Int): String? = when (type % 1000) {
+    0 -> "love"; 1 -> "like"; 2 -> "dislike"; 3 -> "laugh"; 4 -> "emphasize"; 5 -> "question"; 6 -> "emoji"
+    else -> null
+}
+
+/** p:<part>/<guid> or bp:<guid> -> (guid, part). */
+fun associatedTarget(raw: String): Pair<String, Int> {
+    val m = Regex("^p:(\\d+)/(.+)$").find(raw)
+    if (m != null) return m.groupValues[2] to m.groupValues[1].toInt()
+    return raw.removePrefix("bp:") to 0
+}
+
+class History(
+    private val dataDir: File,
+    private val attachmentsDir: File,
+    private val scope: CoroutineScope,
+    private val session: () -> SharedPushStateHandle,
+    private val post: (JSONObject) -> Unit,
+    private val log: (String) -> Unit,
+) {
+    private val stateFile get() = File(dataDir, "icloud-import.json")
+    private val chatsFile get() = File(dataDir, "icloud-chats.json")
+    private val codeFile get() = File(dataDir, "keychain-code")
+
+    @Volatile private var bottles: List<ViableBottle> = emptyList()
+    @Volatile private var job: Job? = null
+    @Volatile private var phase = "idle"
+    @Volatile private var error: String? = null
+    @Volatile private var counts = mutableMapOf("chats" to 0, "attachments" to 0, "messages" to 0, "skipped" to 0)
+
+    private fun saved(): JSONObject = runCatching { JSONObject(stateFile.readText()) }.getOrDefault(JSONObject())
+    private fun save(st: JSONObject) {
+        val tmp = File(dataDir, "icloud-import.json.tmp")
+        tmp.writeText(st.toString())
+        check(tmp.renameTo(stateFile)) { "could not save the import cursor" }
+    }
+
+    private suspend fun joined(): Boolean = runCatching { isInClique(session()) }.getOrDefault(false)
+
+    suspend fun status(): JSONObject {
+        val st = saved()
+        return JSONObject()
+            .put("joined", joined())
+            .put("running", job?.isActive == true)
+            .put("phase", if (job?.isActive == true) phase else if (st.optBoolean("complete")) "complete" else phase)
+            .put("counts", JSONObject(counts.toMap()))
+            .put("lastRun", st.optLong("finishedAt").takeIf { it > 0 } ?: JSONObject.NULL)
+            .put("error", error ?: JSONObject.NULL)
+    }
+
+    suspend fun devices(): JSONObject {
+        if (joined()) return JSONObject().put("joined", true).put("devices", JSONArray())
+        bottles.forEach { runCatching { it.destroy() } }
+        bottles = getBottles(session())
+        val list = bottles.mapIndexed { i, b ->
+            JSONObject().put("id", i).put("name", b.deviceName).put("model", b.modelClass)
+                .put("passcodeLength", b.numericLength.toLong())
+        }
+        log("iCloud Keychain: ${list.size} trusted device(s) can approve this one")
+        return JSONObject().put("joined", false).put("devices", JSONArray(list))
+    }
+
+    /** This device's own escrow code: generated once, kept in the session dir, as the app keeps it in its prefs. */
+    private fun deviceCode(): String {
+        if (codeFile.exists()) return codeFile.readText().trim()
+        val code = SecureRandom().nextInt(1_000_000).toString().padStart(6, '0')
+        codeFile.writeText(code)
+        runCatching { Files.setPosixFilePermissions(codeFile.toPath(), PosixFilePermissions.fromString("rw-------")) }
+        return code
+    }
+
+    suspend fun join(device: Int, passcode: String): JSONObject {
+        if (joined()) return status()
+        val bottle = bottles.getOrNull(device) ?: throw HttpError(409, "list the devices first")
+        require(passcode.isNotEmpty()) { "the passcode is required" }
+        try {
+            joinCliqueWithBottle(session(), bottle.escrow, passcode, deviceCode())
+        } catch (e: Exception) {
+            log("iCloud Keychain join failed: ${e.javaClass.simpleName}")
+            throw HttpError(400, "Apple did not accept that passcode for ${bottle.deviceName} (${e.message})")
+        }
+        log("joined iCloud Keychain")
+        bottles.forEach { runCatching { it.destroy() } }
+        bottles = emptyList()
+        return status()
+    }
+
+    fun start(): JSONObject {
+        if (job?.isActive == true) return JSONObject().put("running", true)
+        error = null
+        counts = mutableMapOf("chats" to 0, "attachments" to 0, "messages" to 0, "skipped" to 0)
+        job = scope.launch {
+            try {
+                if (!joined()) error("join iCloud Keychain first")
+                run()
+            } catch (e: Exception) {
+                error = e.message ?: e.javaClass.simpleName
+                phase = "failed"
+                log("history import failed: $error")
+            }
+        }
+        return JSONObject().put("running", true)
+    }
+
+    /** Apple rate-limits CloudKit; back off and retry like the app does (6 tries, 10 s rising to 30 s). */
+    private suspend fun <T> cloud(what: String, call: suspend () -> T): T {
+        var wait = 10_000L
+        var last: Exception? = null
+        repeat(6) { attempt ->
+            try {
+                return call()
+            } catch (e: Exception) {
+                last = e
+                log("$what failed (attempt ${attempt + 1}): ${e.message}")
+                delay(wait)
+                wait = minOf(wait * 2, 30_000L)
+            }
+        }
+        throw IllegalStateException("$what: ${last?.message}")
+    }
+
+    private fun token(st: JSONObject, key: String): ByteArray? =
+        st.optString(key).ifEmpty { null }?.let { Base64.getDecoder().decode(it) }
+
+    private suspend fun run() {
+        val st = saved().put("complete", false)
+        save(st)
+        val chats = loadChats()
+
+        phase = "chats"
+        pages("chats", { syncCloudChats(session(), it) }, { p -> p.token to p.state }, st, "chatToken") { p ->
+            p.items.forEach { (_, v) ->
+                val c: Any? = v
+                if (c is CloudChat) {
+                    chats[c.chatIdentifier] = chatJson(c)
+                    counts["chats"] = counts.getValue("chats") + 1
+                }
+            }
+            saveChats(chats)
+        }
+
+        phase = "attachments"
+        pages("attachments", { syncCloudAttachments(session(), it) }, { p -> p.token to p.state }, st, "attachmentToken") { p ->
+            val batch = JSONArray()
+            p.items.forEach { (record, v) ->
+                val a: Any? = v
+                if (a is CloudAttachment) {
+                    val m = a.meta
+                    batch.put(JSONObject().put("guid", m.guid).put("record", record)
+                        .put("name", File(m.transferName ?: m.filename ?: "attachment").name)
+                        .put("mime", m.mimeType ?: JSONObject.NULL).put("uti", m.uti ?: JSONObject.NULL)
+                        .put("size", m.totalBytes).put("outgoing", m.isOutgoing))
+                }
+            }
+            for (chunk in batch.chunks()) post(JSONObject().put("type", "history").put("attachments", chunk))
+            counts["attachments"] = counts.getValue("attachments") + batch.length()
+        }
+
+        phase = "messages"
+        pages("messages", { syncCloudMessages(session(), it) }, { p -> p.token to p.state }, st, "messageToken") { p ->
+            val batch = JSONArray()
+            p.items.forEach { (_, v) ->
+                val m: Any? = v
+                if (m is CloudMessage) {
+                    val ev = runCatching { messageEvent(m, chats) }.getOrNull()
+                    if (ev != null) batch.put(ev) else counts["skipped"] = counts.getValue("skipped") + 1
+                }
+            }
+            for (chunk in batch.chunks()) post(JSONObject().put("type", "history").put("messages", chunk))
+            counts["messages"] = counts.getValue("messages") + batch.length()
+        }
+
+        save(st.put("complete", true).put("finishedAt", System.currentTimeMillis()))
+        phase = "complete"
+        log("history import complete: ${counts["chats"]} chat(s), ${counts["messages"]} message(s), " +
+            "${counts["attachments"]} attachment(s), ${counts["skipped"]} skipped")
+    }
+
+    /** Pages one zone from its saved cursor to the end, saving the cursor after each page is delivered. */
+    private suspend fun <P> pages(
+        what: String, fetch: suspend (ByteArray?) -> P, meta: (P) -> Pair<ByteArray, Int>,
+        st: JSONObject, key: String, apply: (P) -> Unit,
+    ) {
+        var tok = token(st, key)
+        while (true) {
+            val page = cloud("fetching a page of $what") { fetch(tok) }
+            apply(page)
+            val (next, state) = meta(page)
+            val same = tok != null && next.contentEquals(tok)
+            tok = next
+            save(st.put(key, Base64.getEncoder().encodeToString(next)))
+            if (state == PAGE_COMPLETE || same) return
+        }
+    }
+
+    private fun JSONArray.chunks(): List<JSONArray> =
+        (0 until length() step BATCH).map { s -> JSONArray().also { c -> for (i in s until minOf(s + BATCH, length())) c.put(get(i)) } }
+
+    // ── Records -> server events ────────────────────────────────────────────
+
+    private fun chatJson(c: CloudChat): JSONObject = JSONObject()
+        .put("participants", JSONArray(c.participants.map { it.uri }))
+        .put("groupId", c.groupId.ifBlank { null } ?: JSONObject.NULL)
+        .put("name", c.displayName?.ifBlank { null } ?: JSONObject.NULL)
+        .put("group", c.style == 43L)
+        .put("me", c.lastAddressedHandle.ifBlank { null } ?: JSONObject.NULL)
+
+    private fun loadChats(): MutableMap<String, JSONObject> {
+        val out = mutableMapOf<String, JSONObject>()
+        runCatching { JSONObject(chatsFile.readText()) }.getOrNull()?.let { j -> j.keys().forEach { out[it] = j.getJSONObject(it) } }
+        return out
+    }
+
+    private fun saveChats(chats: Map<String, JSONObject>) {
+        val tmp = File(dataDir, "icloud-chats.json.tmp")
+        tmp.writeText(JSONObject(chats).toString())
+        check(tmp.renameTo(chatsFile)) { "could not save the chat index" }
+    }
+
+    /** One CloudKit message as the event the live path would have produced, or null to skip it. */
+    private fun messageEvent(m: CloudMessage, chats: Map<String, JSONObject>): JSONObject? {
+        // chatId is "<service>;<-|+>;<chat identifier>", the chat record's chatIdentifier.
+        val ident = m.chatId.split(";").getOrNull(2)?.ifBlank { null } ?: m.chatId
+        val chat = chats[ident]
+        val participants = chat?.optJSONArray("participants")?.takeIf { it.length() > 0 }
+            ?: if (!ident.startsWith("chat")) JSONArray().put(ident) else return null
+        val fromMe = m.flags and FLAG_FROM_ME != 0L
+        val ts = appleTimeToMs(m.time)
+        val base = JSONObject()
+            .put("guid", m.guid)
+            .put("history", true)
+            .put("sender", if (fromMe) (chat?.optString("me")?.ifBlank { null } ?: m.destinationCallerId) else m.sender)
+            .put("fromMe", fromMe)
+            .put("participants", participants)
+            .put("groupId", chat?.opt("groupId") ?: JSONObject.NULL)
+            .put("groupName", chat?.opt("name") ?: JSONObject.NULL)
+            .put("group", chat?.optBoolean("group") ?: false)
+            .put("timestamp", ts)
+        return when (val body = m.message) {
+            is CloudMessageBody.Message -> {
+                val p = body.proto
+                p.dateDelivered?.let { base.put("deliveredAt", appleTimeToMs(it.toLong())) }
+                p.dateRead?.let { base.put("readAt", appleTimeToMs(it.toLong())) }
+                val assocType = p.associatedMessageType?.toInt() ?: 0
+                val assoc = p.associatedMessageGuid
+                if (assoc != null && assocType in 2000..3999) {
+                    val name = tapbackName(assocType) ?: return null
+                    val (target, part) = associatedTarget(assoc)
+                    return base.put("type", "react").put("target", target).put("targetPart", part)
+                        .put("reaction", if (name == "emoji") body.proto4?.associatedMessageEmoji ?: return null else name)
+                        .put("enable", assocType < 3000)
+                }
+                if (assoc != null && assocType != 0) return null // stickers and app updates on another message
+                val rich = p.attributedBody?.let { runCatching { decodeAttributedBody(it) }.getOrNull() }
+                val text = (p.text ?: rich?.text ?: "").replace("￼", "").trim()
+                val atts = JSONArray()
+                rich?.runs?.mapNotNull { it.attachmentGuid }?.distinct()?.forEach { atts.put(JSONObject().put("guid", it)) }
+                if (text.isEmpty() && atts.length() == 0 && p.subject.isNullOrEmpty()) return null
+                val reply = body.proto2?.reply?.let { r -> UUID_RE.findAll(r).lastOrNull()?.value }
+                base.put("type", "message").put("text", text).put("subject", p.subject ?: JSONObject.NULL)
+                    .put("effect", p.effect ?: JSONObject.NULL).put("replyGuid", reply ?: JSONObject.NULL)
+                    .put("attachments", atts)
+            }
+            is CloudMessageBody.TitleChange -> base.put("type", "rename").put("name", body.proto.groupTitle ?: "")
+            else -> null
+        }
+    }
+
+    // ── Attachment files, on demand ─────────────────────────────────────────
+
+    suspend fun attachment(b: JSONObject): JSONObject {
+        val guid = b.getString("guid")
+        require(UUID_RE.matches(guid) || Regex("^[A-Za-z0-9_-]{1,80}$").matches(guid)) { "bad attachment guid" }
+        val name = File(b.optString("name").ifBlank { "attachment" }).name
+        val file = File(File(attachmentsDir, guid).apply { mkdirs() }, name)
+        if (!file.exists()) {
+            cloud("downloading an attachment") { downloadCloudAttachments(session(), mapOf(b.getString("record") to file.path)) }
+        }
+        check(file.exists()) { "iCloud returned no file for that attachment" }
+        return JSONObject().put("path", file.path).put("size", file.length())
+    }
+}

@@ -13,6 +13,8 @@
 //     POST /send /react /edit /unsend /typing /read /validate
 //     POST /facetime/call /facetime/answer /facetime/leave /facetime/decline
 //     GET  /findmy/devices /findmy/friends, POST .../refresh
+//     GET  /icloud/status /icloud/devices    Messages in iCloud (History.kt)
+//     POST /icloud/join /icloud/import /icloud/attachment
 //   engine -> server  POST {SERVER_EVENTS_URL} per inbound event; the journal
 //                     entry is acked only after a 2xx, so nothing is lost.
 //
@@ -140,6 +142,9 @@ class Engine(private val cfg: Config) {
     private val phoneDone = Channel<Unit>(Channel.CONFLATED)
 
     private lateinit var pipeline: EventPipeline
+
+    /** Messages in iCloud: keychain join and history import (History.kt). */
+    val history = History(cfg.dataDir, cfg.attachmentsDir, scope, ::live, ::postEvent, ::log)
 
     // FaceTime: sessions we handed a join link for, so the browser's request to join is approved.
     private val linkedSessions = ConcurrentHashMap<String, Long>()
@@ -774,6 +779,11 @@ fun serve(engine: Engine, cfg: Config): HttpServer {
     route("/findmy/devices/refresh", "POST") { engine.devices(true) }
     route("/findmy/friends", "GET") { engine.friends(false) }
     route("/findmy/friends/refresh", "POST") { engine.friends(true) }
+    route("/icloud/status", "GET") { engine.history.status() }
+    route("/icloud/devices", "GET") { engine.history.devices() }
+    route("/icloud/join", "POST") { engine.history.join(it.optInt("device", -1), it.optString("passcode")) }
+    route("/icloud/import", "POST") { engine.history.start() }
+    route("/icloud/attachment", "POST") { engine.history.attachment(it) }
     server.start()
     return server
 }

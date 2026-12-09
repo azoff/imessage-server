@@ -5,6 +5,10 @@
 // Event types (engine/src/Engine.kt -> toEvent):
 //   message, react, edit, unsend, typing, read, read-on-device, delivered,
 //   rename, participants, send-failed, facetime, state
+//   history: a batch from the Messages in iCloud import (engine History.kt):
+//     {attachments: [...]} metadata, or {messages: [...]} message/react/rename
+//     events. Stored without emitting anything: no sockets, no pushes. Clients
+//     pick them up on their next sync (date_updated).
 import { normalizeAddress } from "./model.js";
 
 const TAPBACKS = new Set(["love", "like", "dislike", "laugh", "emphasize", "question"]);
@@ -20,12 +24,19 @@ export class Ingest {
       insMsg: db.prepare(`INSERT INTO message
         (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
          associated_guid, associated_type, associated_emoji, thread_guid, thread_part, item_type, group_action, group_title,
-         date_delivered)
+         date_delivered, date_read)
         VALUES (@guid, @chat, @handle, @fromMe, @text, @subject, @effect, @ts, @now,
-         @assocGuid, @assocType, @assocEmoji, @threadGuid, @threadPart, @itemType, @groupAction, @groupTitle, @delivered)
+         @assocGuid, @assocType, @assocEmoji, @threadGuid, @threadPart, @itemType, @groupAction, @groupTitle, @delivered, @read)
         ON CONFLICT(guid) DO NOTHING`),
       insAtt: db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`),
+      stageCloudAtt: db.prepare(`INSERT INTO cloud_attachment (guid, ck_record, name, mime_type, uti, total_bytes, is_outgoing)
+        VALUES (@guid, @record, @name, @mime, @uti, @size, @outgoing)
+        ON CONFLICT(guid) DO UPDATE SET ck_record = excluded.ck_record`),
+      cloudAtt: db.prepare("SELECT * FROM cloud_attachment WHERE guid = ?"),
+      insCloudAtt: db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing, ck_record)
+        VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?) ON CONFLICT(guid) DO NOTHING`),
+      setChatReadUpTo: db.prepare("UPDATE chat SET last_read_at = MAX(COALESCE(last_read_at, 0), ?) WHERE rowid = ?"),
       setDelivered: db.prepare("UPDATE message SET date_delivered = ?, date_updated = ? WHERE guid = ? AND date_delivered IS NULL"),
       setReadUpTo: db.prepare(`UPDATE message SET date_read = ?, date_updated = ?
         WHERE chat_rowid = ? AND is_from_me = 1 AND date_read IS NULL AND date_created <= ?`),
@@ -60,6 +71,7 @@ export class Ingest {
       case "participants": return this.participants(ev);
       case "send-failed": return this.sendFailed(ev);
       case "facetime": return this.facetime(ev);
+      case "history": return this.history(ev);
       default: return; // unknown types are acked and dropped
     }
   }
@@ -75,7 +87,7 @@ export class Ingest {
       ts: ev.timestamp || now, now,
       assocGuid: null, assocType: null, assocEmoji: null,
       threadGuid: ev.replyGuid || null, threadPart: ev.replyGuid ? (ev.replyPart ?? "0:0:0") : null,
-      itemType: 0, groupAction: 0, groupTitle: null, delivered: fromMe ? null : now,
+      itemType: 0, groupAction: 0, groupTitle: null, delivered: fromMe ? null : now, read: null,
       ...extra,
     });
     return { chat, inserted: info.changes > 0 };
@@ -92,16 +104,48 @@ export class Ingest {
     this.emitMessage("new-message", ev.guid);
   }
 
-  react(ev) {
+  reactFields(ev) {
     const name = ev.reaction;
     const type = TAPBACKS.has(name) ? name : "emoji";
-    const { inserted } = this.insertMessage(ev, {
+    return {
       text: null,
       assocGuid: `p:${ev.targetPart ?? 0}/${ev.target}`,
       assocType: ev.enable === false ? `-${type}` : type,
       assocEmoji: type === "emoji" ? name : null,
-    });
+    };
+  }
+
+  react(ev) {
+    const { inserted } = this.insertMessage(ev, this.reactFields(ev));
     if (inserted) this.emitMessage("new-message", ev.guid);
+  }
+
+  /** A history import batch: stored quietly, idempotent by guid, so a rerun or a retried batch changes nothing. */
+  history(ev) {
+    for (const a of ev.attachments ?? []) {
+      if (!a.guid || !a.record) continue;
+      this.q.stageCloudAtt.run({ guid: a.guid, record: a.record, name: a.name || "attachment", mime: a.mime || null,
+        uti: a.uti || null, size: a.size || 0, outgoing: a.outgoing ? 1 : 0 });
+    }
+    for (const m of ev.messages ?? []) {
+      if (!m.guid) continue;
+      const fromMe = !!m.fromMe;
+      const dates = { delivered: m.deliveredAt || (fromMe ? null : m.timestamp), read: m.readAt || null };
+      let extra;
+      if (m.type === "message") extra = dates;
+      else if (m.type === "react") extra = { ...dates, ...this.reactFields(m) };
+      else if (m.type === "rename") extra = { ...dates, text: null, itemType: 2, groupTitle: m.name || null };
+      else continue;
+      const { chat, inserted } = this.insertMessage(m, extra);
+      this.q.setChatReadUpTo.run(m.timestamp || 0, chat.rowid);
+      if (m.type === "rename" && m.name && !chat.display_name) this.q.setChatName.run(m.name, chat.rowid);
+      if (!inserted || m.type !== "message") continue;
+      const row = this.model.q.msgByGuid.get(m.guid);
+      for (const { guid } of m.attachments ?? []) {
+        const a = this.q.cloudAtt.get(guid);
+        if (a) this.q.insCloudAtt.run(a.guid, row.rowid, a.name, a.mime_type, a.uti, a.total_bytes, a.is_outgoing, a.ck_record);
+      }
+    }
   }
 
   edit(ev) {

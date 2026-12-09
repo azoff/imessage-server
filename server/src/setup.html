@@ -72,6 +72,25 @@
   <button id="codeSubmit">Verify</button>
 </section>
 
+<section id="icloud" hidden>
+  <h2>Message history</h2>
+  <p>Imports your history from Messages in iCloud. It's end-to-end encrypted, so this server first joins your
+    iCloud Keychain. Apple asks for the passcode of a device that is already in it, such as your iPhone.
+    The passcode goes to Apple and isn't stored here.</p>
+  <div id="icloudState" class="muted"></div>
+  <div id="joinBox" hidden>
+    <button id="findDevices" class="secondary">Find my devices</button>
+    <div id="deviceList"></div>
+    <div id="passBox" hidden>
+      <label for="devpass">Passcode of <span id="devname"></span></label>
+      <input id="devpass" type="password" inputmode="numeric" autocomplete="off">
+      <button id="joinSubmit">Join iCloud Keychain</button>
+    </div>
+  </div>
+  <button id="importStart" hidden>Import history</button>
+  <p class="muted">Photos and other attachments stay in iCloud until you open them.</p>
+</section>
+
 <script>
 const $ = (id) => document.getElementById(id);
 let pw = sessionStorage.getItem("bbpw") || new URLSearchParams(location.search).get("guid") || "";
@@ -92,6 +111,22 @@ function show(state) {
   if (state === "needs-phone") $("phone").hidden = false;
   if (state === "needs-login") $("login").hidden = false;
   if (state === "needs-2fa") $("twofa").hidden = false;
+  $("icloud").hidden = state !== "ready";
+}
+
+let chosenDevice = null;
+async function refreshIcloud() {
+  const ic = await api("GET", "/setup/icloud");
+  const c = ic.counts || {};
+  const progress = `${c.chats || 0} chats, ${c.messages || 0} messages, ${c.attachments || 0} attachments`;
+  $("icloudState").textContent = !ic.joined ? "Not yet in your iCloud Keychain."
+    : ic.running ? `Importing (${ic.phase}): ${progress} so far…`
+    : ic.error ? `Import stopped: ${ic.error}`
+    : ic.phase === "complete" ? `Imported: ${progress}${ic.lastRun ? ` (finished ${new Date(ic.lastRun).toLocaleString()})` : ""}.`
+    : "In your iCloud Keychain. Ready to import.";
+  $("joinBox").hidden = ic.joined;
+  $("importStart").hidden = !ic.joined || ic.running;
+  $("importStart").textContent = ic.phase === "complete" ? "Import again (fetches only what changed)" : "Import history";
 }
 
 async function refresh() {
@@ -103,6 +138,7 @@ async function refresh() {
     if (st.phone?.request) { $("reqtext").value = st.phone.request; }
     if (st.phone?.gateway) { $("gw").textContent = st.phone.gateway; $("sendbox").hidden = false; }
     show(st.state);
+    if (st.state === "ready") await refreshIcloud();
   } catch (e) { $("err").textContent = e.message; }
 }
 
@@ -131,6 +167,25 @@ $("loginSubmit").onclick = () => act(async () => {
   $("pass").value = "";
 });
 $("codeSubmit").onclick = () => act(async () => { await api("POST", "/setup/2fa", { code: $("code").value.trim() }); $("code").value = ""; });
+
+$("findDevices").onclick = () => act(async () => {
+  $("deviceList").textContent = "Looking for your devices…";
+  const out = await api("GET", "/setup/icloud/devices");
+  $("deviceList").textContent = out.devices.length ? "" : "Apple listed no devices that can approve this one.";
+  for (const d of out.devices) {
+    const b = document.createElement("button");
+    b.className = "secondary";
+    b.textContent = `${d.name} (${d.model}, ${d.passcodeLength}-digit passcode)`;
+    b.onclick = () => { chosenDevice = d.id; $("devname").textContent = d.name; $("passBox").hidden = false; $("devpass").focus(); };
+    $("deviceList").append(b, document.createElement("br"));
+  }
+});
+$("joinSubmit").onclick = () => act(async () => {
+  try { await api("POST", "/setup/icloud/join", { device: chosenDevice, passcode: $("devpass").value }); }
+  finally { $("devpass").value = ""; }
+  $("passBox").hidden = true; $("deviceList").textContent = "";
+});
+$("importStart").onclick = () => act(() => api("POST", "/setup/icloud/import"));
 
 if (pw) $("unlock").click();
 </script>

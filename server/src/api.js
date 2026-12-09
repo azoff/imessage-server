@@ -354,8 +354,14 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     if (!a) return fail(res, 404, "Attachment does not exist!", "Not Found");
     ok(res, model.attachmentJson(a));
   });
-  r.get("/attachment/:guid/download", (req, res) => {
-    const a = db.prepare("SELECT * FROM attachment WHERE guid = ?").get(req.params.guid);
+  r.get("/attachment/:guid/download", wrap(async (req, res) => {
+    let a = db.prepare("SELECT * FROM attachment WHERE guid = ?").get(req.params.guid);
+    // Imported history: the file stays in iCloud until someone opens it.
+    if (a && !a.path && a.ck_record) {
+      const got = await engine.call("POST", "/icloud/attachment", { record: a.ck_record, guid: a.guid, name: a.transfer_name }, 600_000);
+      db.prepare("UPDATE attachment SET path = ?, total_bytes = ? WHERE rowid = ?").run(got.path, got.size || a.total_bytes, a.rowid);
+      a = db.prepare("SELECT * FROM attachment WHERE rowid = ?").get(a.rowid);
+    }
     if (!a || !a.path) return fail(res, 404, "Attachment does not exist!", "Not Found");
     const resolved = path.resolve(a.path);
     if (!resolved.startsWith(path.resolve(attachmentsDir) + path.sep) || !fs.existsSync(resolved)) {
@@ -364,7 +370,7 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     res.type(a.mime_type || "application/octet-stream");
     res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(a.transfer_name)}"`);
     res.sendFile(resolved);
-  });
+  }));
 
   // ── FaceTime ─────────────────────────────────────────────────────────────
   r.post("/facetime/answer/:uuid", wrap(async (req, res) => {
@@ -402,12 +408,18 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   r.post("/setup/login", wrap(async (req, res) =>
     ok(res, await engine.post("/login", { username: req.body.username, password: req.body.password }))));
   r.post("/setup/2fa", wrap(async (req, res) => ok(res, await engine.post("/login/2fa", { code: req.body.code }))));
+  // Messages in iCloud: join the keychain with a trusted device's passcode, then import history.
+  r.get("/setup/icloud", wrap(async (req, res) => ok(res, await engine.get("/icloud/status"))));
+  r.get("/setup/icloud/devices", wrap(async (req, res) => ok(res, await engine.get("/icloud/devices"))));
+  r.post("/setup/icloud/join", wrap(async (req, res) =>
+    ok(res, await engine.post("/icloud/join", { device: Number(req.body.device), passcode: String(req.body.passcode ?? "") }))));
+  r.post("/setup/icloud/import", wrap(async (req, res) => ok(res, await engine.post("/icloud/import"))));
 
   r.use((req, res) => fail(res, 404, `Not supported by this server: ${req.method} ${req.path}`, "Not Found"));
 
   // eslint-disable-next-line no-unused-vars
   r.use((err, req, res, next) => {
-    if (err instanceof EngineError) return fail(res, err.status === 503 ? 503 : 500, err.message, "iMessage Error");
+    if (err instanceof EngineError) return fail(res, [400, 409, 503].includes(err.status) ? err.status : 500, err.message, "iMessage Error");
     console.error(`[api] ${req.method} ${req.path}: ${err.stack ?? err}`);
     fail(res, 500, err.message ?? "Internal error");
   });

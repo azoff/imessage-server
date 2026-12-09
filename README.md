@@ -27,9 +27,12 @@ Not there yet:
 - **Phone number re-validation.** Apple periodically wants the number
   confirmed again. The engine doesn't notice yet; the plan is for it to ask
   through the server and for phone-setup to answer by itself.
-- **History import.** Only messages received after registration are stored.
-  The backend can read Messages in iCloud, but that needs an iCloud Keychain
-  join from a trusted device.
+
+History from Messages in iCloud (0.2.0) is new: on `/setup`, once signed in,
+the server joins your iCloud Keychain with the passcode of a device already in
+it (your iPhone, say), then imports chats and messages. Attachments stay in
+iCloud until a client opens them. An import can be rerun; it fetches only what
+changed. It needs Messages in iCloud turned on for the Apple ID.
 
 > [!WARNING]
 > This is unofficial and reverse-engineered. It isn't affiliated with Apple,

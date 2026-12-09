@@ -62,7 +62,17 @@ CREATE TABLE IF NOT EXISTS attachment (
   uti           TEXT,
   total_bytes   INTEGER NOT NULL DEFAULT 0,
   path          TEXT,                                -- under ATTACHMENTS_DIR; null until downloaded
-  is_outgoing   INTEGER NOT NULL DEFAULT 0
+  is_outgoing   INTEGER NOT NULL DEFAULT 0,
+  ck_record     TEXT                                 -- Messages in iCloud record: fetched on first download
+);
+CREATE TABLE IF NOT EXISTS cloud_attachment (      -- history import: metadata, until its message arrives
+  guid        TEXT PRIMARY KEY,
+  ck_record   TEXT NOT NULL,
+  name        TEXT NOT NULL,
+  mime_type   TEXT,
+  uti         TEXT,
+  total_bytes INTEGER NOT NULL DEFAULT 0,
+  is_outgoing INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS scheduled_message (
   id            INTEGER PRIMARY KEY,
@@ -92,5 +102,8 @@ export function openDb(path) {
   db.pragma("foreign_keys = ON");
   db.pragma("busy_timeout = 5000");
   db.exec(SCHEMA);
+  // Columns added after 0.1.0.
+  const cols = new Set(db.prepare("PRAGMA table_info(attachment)").all().map((c) => c.name));
+  if (!cols.has("ck_record")) db.exec("ALTER TABLE attachment ADD COLUMN ck_record TEXT");
   return db;
 }
