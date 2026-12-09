@@ -95,7 +95,7 @@ class History(
     /** Why records were skipped: event (group photo, location share, ...), sticker (stickers and app updates on
      *  a message), empty (no text or attachment), tapback (an unsupported one), no-chat, error. */
     @Volatile private var skips = mutableMapOf<String, Int>()
-    /** The shapes of chat ids no record matched (digits as 9, letters as a: no addresses), for diagnosis. */
+    /** Messages without a chat record, by the shape of the id that keyed them (digits as 9, letters as a). */
     @Volatile private var unmatched = mutableMapOf<String, Int>()
     private fun shape(s: String) = s.replace(Regex("[0-9]"), "9").replace(Regex("[a-z]"), "a").replace(Regex("[A-Z]"), "A").take(48)
     private fun skip(reason: String): JSONObject? {
@@ -234,12 +234,13 @@ class History(
             if (st.optInt("format", 1) == 2) post(JSONObject().put("type", "history").put("resetImported", true))
             st.put("format", 3)
         }
-        // Format 4: messages whose chat id matches no record now fall back to their own group id. Only
-        // previously skipped messages change, and inserts are idempotent, so nothing is dropped first.
-        if (st.optInt("format", 1) < 4) {
-            log("history import: re-reading messages for ones without a chat record (format 4)")
+        // Formats 4 and 5: messages whose chat id matches no record fall back to their own group id, and
+        // any non-address id stands for a group. Only previously skipped messages change, and inserts are
+        // idempotent, so nothing is dropped first.
+        if (st.optInt("format", 1) < 5) {
+            log("history import: re-reading messages for ones without a chat record (format 5)")
             st.remove("messageToken")
-            st.put("format", 4)
+            st.put("format", 5)
         }
         save(st)
         val chats = loadChats()
@@ -348,21 +349,27 @@ class History(
     private fun messageEvent(m: CloudMessage, chats: Map<String, JSONObject>): JSONObject? {
         // chatId is "<service>;<-|+>;<chat identifier>", the chat record's chatIdentifier.
         val ident0 = m.chatId.split(";").getOrNull(2)?.ifBlank { null } ?: m.chatId
-        // A message also names its group in proto4; use it when the chat id matches no record.
+        val isAddress = { s: String -> s.contains("@") || Regex("^\\+?[0-9]{3,15}$").matches(s) }
+        // A message also names its group in proto4: the fallback when its chat id matches no record.
         val ownGroup = (m.message as? CloudMessageBody.Message)?.proto4?.groupId?.ifBlank { null }
-        val ident = if (chats[ident0] == null && chats[m.chatId] == null && ownGroup != null) ownGroup else ident0
-        val chat = chats[ident] ?: chats[m.chatId]
+        val byId = chats[ident0] ?: chats[m.chatId]
+        val ident = when {
+            byId != null || isAddress(ident0) -> ident0
+            ownGroup != null -> ownGroup
+            else -> ident0
+        }
+        val chat = byId ?: chats[ident]
         val fromMe = m.flags and FLAG_FROM_ME != 0L
-        val looksLikeAddress = ident.contains("@") || Regex("^\\+?[0-9]{3,15}$").matches(ident)
+        val looksLikeAddress = isAddress(ident)
         val members = chat?.optJSONArray("participants")?.takeIf { it.length() > 0 }
         // A group whose chat record is gone (or lists nobody) is still that group: keyed by its id, with
         // the members its messages reveal. It never becomes a one-to-one chat or the self-chat.
         val orphanGroup = members == null && !looksLikeAddress
-        if (orphanGroup && !(UUID_RE.matches(ident) || ident.startsWith("chat"))) {
-            val key = "${shape(m.chatId)}${if (ownGroup != null) " +group" else ""}"
-            unmatched[key] = (unmatched[key] ?: 0) + 1
+        if (orphanGroup && ident.isBlank()) {
+            unmatched["(no chat id)"] = (unmatched["(no chat id)"] ?: 0) + 1
             return skip("no-chat")
         }
+        if (orphanGroup) { val k = "orphan group id " + shape(ident); unmatched[k] = (unmatched[k] ?: 0) + 1 }
         val participants = members ?: when {
             orphanGroup -> if (fromMe || m.sender.isBlank()) JSONArray() else JSONArray().put(m.sender)
             else -> JSONArray().put(ident)
