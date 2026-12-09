@@ -77,6 +77,14 @@ function guard(req, res, next) {
 const app = express();
 app.set("trust proxy", 1); // https-portal
 app.disable("x-powered-by");
+if (env("LOG_REQUESTS", "1") !== "0") {
+  // Paths only: query strings can carry the password.
+  app.use((req, res, next) => {
+    const t = process.hrtime.bigint();
+    res.on("finish", () => console.log(`[http] ${req.method} ${req.path} ${res.statusCode} ${Number(process.hrtime.bigint() - t) / 1e6 | 0}ms`));
+    next();
+  });
+}
 app.use(express.json({ limit: "2mb" }));
 app.use(express.urlencoded({ extended: false }));
 app.use(guard);
@@ -101,6 +109,14 @@ const io = new SocketServer(server, { cors: { origin: false }, maxHttpBufferSize
 io.on("connection", (socket) => {
   console.log(`[socket] client connected (${io.engine.clientsCount} open)`);
   socket.on("disconnect", (reason) => console.log(`[socket] client disconnected: ${reason} (${io.engine.clientsCount} open)`));
+  // The BlueBubbles app's heartbeat: every 30 s it emits get-fcm-client and rebuilds the
+  // socket after two missed acks. Answered like BlueBubbles Server does.
+  socket.on("get-fcm-client", (_payload, ack) => {
+    if (typeof ack !== "function") return;
+    ack(fcm.enabled
+      ? { status: 200, message: "Success", data: fcm.clientConfig }
+      : { status: 500, message: "Google Services file not found.", error: { type: "Server Error", message: "Google Services file not found." } });
+  });
 });
 
 // The scheduler sends through the API's sendText, and the API serves the scheduler's routes.

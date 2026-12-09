@@ -122,6 +122,14 @@ test("socket.io answers nothing, not even its handshake, without the password", 
   assert.match(await ok.text(), /"sid"/);
 });
 
+test("the BlueBubbles heartbeat (get-fcm-client) is acked", async () => {
+  const s = connect(base, { query: { guid: PW }, transports: ["websocket"], reconnection: false });
+  await new Promise((resolve, reject) => { s.on("connect", resolve); s.on("connect_error", reject); });
+  const reply = await s.timeout(3000).emitWithAck("get-fcm-client", {});
+  assert.ok(reply.status === 200 || reply.status === 500);
+  s.close();
+});
+
 test("server/info reports ready, signed in, v2", async () => {
   const d = (await (await get("/api/v1/server/info")).json()).data;
   assert.equal(d.helper_connected, true);
