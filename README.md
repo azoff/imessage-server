@@ -25,8 +25,8 @@ real-world use yet. Issues and fixes welcome.
 Not there yet:
 
 - **Phone number re-validation.** Apple periodically wants the number
-  confirmed again. The engine doesn't notice yet; the plan is for it to ask
-  through the server and for phone-setup to answer by itself.
+  confirmed again. The engine doesn't notice yet. The plan, and what to
+  capture when it happens, is in [docs/phone-revalidation.md](docs/phone-revalidation.md).
 
 History from Messages in iCloud (0.2.0) is new: on `/setup`, once signed in,
 the server joins your iCloud Keychain with the passcode of a device already in
