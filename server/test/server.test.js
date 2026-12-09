@@ -297,6 +297,8 @@ test("history import: stored quietly, idempotent, attachments fetched on first d
     mime: "image/heic", uti: "public.heic", size: 1234, outgoing: false }] })).status, 200);
   assert.equal((await event(batch)).status, 200);
   assert.equal((await event(batch)).status, 200); // a retried batch changes nothing
+  const caughtUp = (await (await post("/api/v1/message/query", { after: Date.now() - 60_000, limit: 1000 })).json()).data;
+  assert.ok(!caughtUp.some((m) => m.guid.startsWith("HIST-")), "after compares send times: history isn't caught up");
   await new Promise((r) => setTimeout(r, 200));
   assert.equal(received.slice(before).filter((e) => e.name === "new-message").length, 0, "history must not notify");
 
@@ -314,6 +316,19 @@ test("history import: stored quietly, idempotent, attachments fetched on first d
   assert.equal(engineCalls.filter((c) => c.path === "/icloud/attachment").length, 1);
   await get("/api/v1/attachment/at_0_HIST/download"); // now on disk: no second fetch
   assert.equal(engineCalls.filter((c) => c.path === "/icloud/attachment").length, 1);
+});
+
+test("history: a group stays a group, even with one other member, and a group id is never an address", async () => {
+  const GID = "5C9A6E2B-1D3F-4A7B-9E8C-0F1A2B3C4D5E";
+  await event({ type: "history", messages: [{ type: "message", guid: "GRP-1", sender: `tel:${BOB}`, fromMe: false,
+    participants: [`tel:${BOB}`, `tel:${ME}`], groupId: GID, groupName: "Two of us", group: true, timestamp: Date.now() - 5000,
+    text: "small group", attachments: [] }] });
+  const chat = await (await get(`/api/v1/chat/${encodeURIComponent(`iMessage;+;${GID}`)}`)).json();
+  assert.equal(chat.data.style, 43);
+  assert.equal(chat.data.displayName, "Two of us");
+  const { normalizeAddress } = await import("../src/model.js");
+  assert.equal(normalizeAddress(GID), GID);
+  assert.equal(normalizeAddress("tel:(555) 555-0123"), "+15555550123");
 });
 
 test("history window: imported messages older than pruneBefore go, live ones and newer ones stay", async () => {

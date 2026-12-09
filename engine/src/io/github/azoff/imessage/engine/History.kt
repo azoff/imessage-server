@@ -202,6 +202,15 @@ class History(
     private suspend fun run(requestedDays: Int?) {
         val days = requestedDays ?: saved().optInt("days", defaultDays)
         val st = saved().put("complete", false).put("days", days)
+        // Format 2: before it, group messages were filed under one-to-one chats (the chat index lacked
+        // group UUIDs). Re-key the index, have the server drop what was imported, and refetch messages.
+        if (st.optInt("format", 1) < 2) {
+            log("history import: re-indexing chats and re-importing messages (format 2)")
+            st.remove("chatToken"); st.remove("messageToken")
+            chatsFile.delete()
+            post(JSONObject().put("type", "history").put("resetImported", true))
+            st.put("format", 2)
+        }
         save(st)
         val chats = loadChats()
         val cutoff = if (days > 0) System.currentTimeMillis() - days * 86_400_000L else 0L
@@ -213,7 +222,10 @@ class History(
             p.items.forEach { (_, v) ->
                 val c: Any? = v
                 if (c is CloudChat) {
-                    chats[c.chatIdentifier] = chatJson(c)
+                    // Messages name their chat by identifier (one-to-one, chatNNN) or, for groups, by the
+                    // group's UUID, so the chat is findable under each.
+                    val j = chatJson(c)
+                    for (key in listOf(c.chatIdentifier, c.groupId, c.originalGroupId)) if (key.isNotBlank()) chats[key] = j
                     counts["chats"] = counts.getValue("chats") + 1
                 }
             }
@@ -306,9 +318,11 @@ class History(
     private fun messageEvent(m: CloudMessage, chats: Map<String, JSONObject>): JSONObject? {
         // chatId is "<service>;<-|+>;<chat identifier>", the chat record's chatIdentifier.
         val ident = m.chatId.split(";").getOrNull(2)?.ifBlank { null } ?: m.chatId
-        val chat = chats[ident]
+        val chat = chats[ident] ?: chats[m.chatId]
+        // Without its chat record, only an address can stand in for the chat; a group id can't.
+        val looksLikeAddress = ident.contains("@") || Regex("^\\+?[0-9]{3,15}$").matches(ident)
         val participants = chat?.optJSONArray("participants")?.takeIf { it.length() > 0 }
-            ?: if (!ident.startsWith("chat")) JSONArray().put(ident) else return null
+            ?: if (looksLikeAddress) JSONArray().put(ident) else return null
         val fromMe = m.flags and FLAG_FROM_ME != 0L
         val ts = appleTimeToMs(m.time)
         val base = JSONObject()

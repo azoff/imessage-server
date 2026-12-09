@@ -71,7 +71,7 @@ All under `/api/v1` unless noted.
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/message/count`, `/message/count/updated`, `/message/count/me` | `?after&before` |
-| POST | `/message/query` | `{ chatGuid?, after?, before?, limit?, offset?, sort? }`. `after` matches messages created **or updated** after it, for incremental sync. Each message includes `chats` |
+| POST | `/message/query` | `{ chatGuid?, after?, before?, limit?, offset?, sort? }`. `after` and `before` compare the send time (`dateCreated`, ms), as BlueBubbles Server does, so imported history never shows up in a catch-up. Each message includes `chats` |
 | GET | `/message/:guid` | |
 | POST | `/message/text` | `{ chatGuid, message, tempGuid?, subject?, effectId?, selectedMessageGuid?, partIndex? }`. The echo carries `tempGuid` |
 | POST | `/message/attachment` | multipart: `attachment` file, `chatGuid`, `tempGuid`, `name`, and optionally `subject`, `effectId`, `selectedMessageGuid`, `partIndex` |

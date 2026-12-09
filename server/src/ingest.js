@@ -124,6 +124,7 @@ export class Ingest {
 
   /** A history import batch: stored quietly, idempotent by guid, so a rerun or a retried batch changes nothing. */
   history(ev) {
+    if (ev.resetImported) this.resetImported();
     if (ev.pruneBefore) this.prune(ev.pruneBefore);
     for (const a of ev.attachments ?? []) {
       if (!a.guid || !a.record) continue;
@@ -228,6 +229,13 @@ export class Ingest {
 
   sendFailed(ev) {
     if (this.q.setError.run(ev.code || 4, Date.now(), ev.target).changes > 0) this.emitMessage("updated-message", ev.target);
+  }
+
+  /** Drops every imported message (and chats left empty), before an import starts over. */
+  resetImported() {
+    const gone = this.db.prepare("DELETE FROM message WHERE imported = 1").run().changes;
+    const chats = this.db.prepare("DELETE FROM chat WHERE NOT EXISTS (SELECT 1 FROM message m WHERE m.chat_rowid = chat.rowid)").run().changes;
+    console.log(`[ingest] history reset: removed ${gone} imported message(s) and ${chats} empty chat(s)`);
   }
 
   /** Drops imported messages sent before `before` (ms), their attachment files, and chats left empty. */

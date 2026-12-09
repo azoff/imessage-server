@@ -183,11 +183,12 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
       where.push("m.chat_rowid = (SELECT rowid FROM chat WHERE guid = ?)");
       args.push(p.chatGuid);
     }
-    // `after`/`before` are ms. Incremental sync asks for what changed since its last sync,
-    // so `after` matches edits, receipts and retractions too (date_updated).
+    // `after`/`before` are ms and compare the send time (dateCreated), as BlueBubbles Server does.
+    // Catch-up clients (KB, the app's incremental sync) ask "after my last message"; imported
+    // history keeps its original send times, so an import never floods them.
     if (p.after !== undefined && p.after !== null && p.after !== "") {
-      where.push("(m.date_created > ? OR m.date_updated > ?)");
-      args.push(int(p.after, 0), int(p.after, 0));
+      where.push("m.date_created > ?");
+      args.push(int(p.after, 0));
     }
     if (p.before !== undefined && p.before !== null && p.before !== "") {
       where.push("m.date_created < ?");

@@ -7,6 +7,8 @@ export function normalizeAddress(raw) {
   let a = String(raw ?? "").trim();
   a = a.replace(/^(tel:|mailto:)/i, "");
   if (a.includes("@")) return a.toLowerCase();
+  // Not a phone number (a group id, a business id): keep it whole rather than strip it to digits.
+  if (/[a-z]/i.test(a)) return a;
   const digits = a.replace(/[^\d+]/g, "");
   if (digits.startsWith("+")) return digits;
   if (digits.length === 10) return "+1" + digits;
@@ -61,14 +63,14 @@ export class Model {
    * keyed by the other address; groups by Apple's group id (sender_guid), or,
    * without one, by a hash of the other participants.
    */
-  resolveChat({ participants = [], groupId = null, groupName = null, sender = null }) {
+  resolveChat({ participants = [], groupId = null, groupName = null, sender = null, group = false }) {
     const all = [...new Set(participants.map(normalizeAddress).filter(Boolean))];
     const others = all.filter((a) => !this.isMine(a));
     const mine = all.find((a) => this.isMine(a)) ?? (sender && this.isMine(sender) ? normalizeAddress(sender) : null)
       ?? this.myHandles[0] ?? null;
     // A known group stays that group even if it has shrunk to one other member.
     const known = groupId ? this.q.chatByGroupId.get(groupId) : null;
-    if (known || others.length > 1) {
+    if (known || others.length > 1 || (group && others.length > 0)) {
       const id = groupId || "chat" + createHash("sha256").update(others.sort().join(",")).digest("hex").slice(0, 16);
       let chat = known || this.q.chatByGuid.get(`iMessage;+;${id}`);
       if (!chat) {
