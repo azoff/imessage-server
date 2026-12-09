@@ -64,6 +64,13 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     chats: db.prepare("SELECT COUNT(*) n FROM chat").get().n,
     attachments: db.prepare("SELECT COUNT(*) n FROM attachment").get().n,
   }));
+  r.get("/server/statistics/media", (req, res) => ok(res, {
+    images: db.prepare("SELECT COUNT(*) n FROM attachment WHERE mime_type LIKE 'image/%'").get().n,
+    videos: db.prepare("SELECT COUNT(*) n FROM attachment WHERE mime_type LIKE 'video/%'").get().n,
+    locations: 0,
+  }));
+  // The app's settings screen offers server updates; this server updates through its image.
+  r.get("/server/update/check", (req, res) => ok(res, { available: false, current: "1.9.9", metadata: null }));
 
   // Firebase: the client's push config and its device token. Without credentials the
   // client is told so ("Google Services file not found.") and keeps its socket open instead.
@@ -384,6 +391,8 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   // ── Contacts: none on the server; the client uses the phone's own. ───────
   r.get("/contact", (req, res) => ok(res, []));
   r.post("/contact/query", (req, res) => ok(res, []));
+  // The app offers to upload the phone's contacts; nothing here uses them, so accept and drop them.
+  r.post("/contact", (req, res) => ok(res, []));
 
   // ── Setup (imessage-server only; driven by /setup and phone-setup) ───────
   r.get("/setup/status", wrap(async (req, res) => ok(res, await engine.refreshStatus())));

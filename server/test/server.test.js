@@ -130,6 +130,13 @@ test("the BlueBubbles heartbeat (get-fcm-client) is acked", async () => {
   s.close();
 });
 
+test("settings-screen endpoints answer", async () => {
+  assert.equal((await (await get("/api/v1/server/update/check")).json()).data.available, false);
+  assert.equal(typeof (await (await get("/api/v1/server/statistics/media")).json()).data.images, "number");
+  const r = await fetch(`${base}/api/v1/contact?guid=${PW}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "[]" });
+  assert.equal(r.status, 200);
+});
+
 test("server/info reports ready, signed in, v2", async () => {
   const d = (await (await get("/api/v1/server/info")).json()).data;
   assert.equal(d.helper_connected, true);

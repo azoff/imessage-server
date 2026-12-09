@@ -81,7 +81,7 @@ if (env("LOG_REQUESTS", "1") !== "0") {
   // Paths only: query strings can carry the password.
   app.use((req, res, next) => {
     const t = process.hrtime.bigint();
-    res.on("finish", () => console.log(`[http] ${req.method} ${req.path} ${res.statusCode} ${Number(process.hrtime.bigint() - t) / 1e6 | 0}ms`));
+    res.on("finish", () => console.log(`[http] ${req.method} ${req.originalUrl.split("?")[0]} ${res.statusCode} ${Number(process.hrtime.bigint() - t) / 1e6 | 0}ms`));
     next();
   });
 }
