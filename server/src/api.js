@@ -115,7 +115,7 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   r.post("/chat/new", wrap(async (req, res) => {
     const addresses = (req.body.addresses ?? []).map(normalizeAddress).filter(Boolean);
     if (!addresses.length) return fail(res, 400, "No addresses provided!", "Validation Error");
-    const { chat } = model.resolveChat({ participants: [...addresses, ...model.myHandles.slice(0, 1)] });
+    const { chat } = model.resolveChat({ participants: [...addresses, model.defaultHandle()].filter(Boolean) });
     if (req.body.message) await sendText({ chat, text: req.body.message });
     ok(res, model.chatJson(model.q.chatByGuid.get(chat.guid), { withLastMessage: true }));
   }));

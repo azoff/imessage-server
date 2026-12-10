@@ -120,7 +120,7 @@ none, read it back.
 |---|---|---|
 | GET | `/icloud/account` | The app's profile page: own handles as `vetted_aliases`, connection status, `active_alias` |
 | GET | `/icloud/contact` | `{}`: the account's own contact card isn't available |
-| POST | `/icloud/account/alias` | `{ alias }`: one of the account's handles, used for new chats |
+| POST | `/icloud/account/alias` | `{ alias }`: one of the account's handles, the handle every one-to-one chat sends from (default: our phone number). A group keeps the handle its members know us by |
 
 ### FaceTime
 

@@ -367,7 +367,21 @@ test("contacts: the released app's untagged upload replaces, and an unpaged read
   assert.equal(page.length, 1000);
 });
 
-test("profile: account info lists our handles; the alias picks the handle new chats send from", async () => {
+test("one-to-one chats send from our phone number, even one first seen addressed to our email", async () => {
+  const DAVE = "+15555550177";
+  await event({ type: "history", messages: [{ type: "message", guid: "DAVE-OLD", history: true, sender: `mailto:${ME_EMAIL}`,
+    fromMe: true, participants: [`tel:${DAVE}`], chatIdentifier: DAVE, text: "old", timestamp: Date.now() - 60_000 }] });
+  await event({ type: "message", guid: "DAVE-IN", sender: `tel:${DAVE}`, participants: [`tel:${DAVE}`, `mailto:${ME_EMAIL}`], text: "hey" });
+  const chat = (await (await get(`/api/v1/chat/iMessage;-;${DAVE}`)).json()).data;
+  assert.equal(chat.lastAddressedHandle, ME);
+  assert.equal((await post("/api/v1/message/text", { chatGuid: `iMessage;-;${DAVE}`, tempGuid: "temp-dave", message: "yo",
+    method: "private-api" })).status, 200);
+  const call = engineCalls.findLast((c) => c.path === "/send");
+  assert.equal(call.body.sender, `tel:${ME}`);
+  assert.deepEqual(call.body.participants.sort(), [`tel:${DAVE}`, `tel:${ME}`].sort());
+});
+
+test("profile: account info lists our handles; the alias picks the handle one-to-one chats send from", async () => {
   const acct = (await (await get("/api/v1/icloud/account")).json()).data;
   assert.equal(acct.login_status_message, "Connected");
   assert.ok(acct.vetted_aliases.length >= 1 && acct.vetted_aliases.every((a) => a.Status === 3));

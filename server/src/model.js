@@ -50,10 +50,25 @@ export class Model {
     };
   }
 
-  /** The handle new chats send from: the alias chosen in the app's profile page, else the first. */
+  /**
+   * The handle one-to-one chats send from: the alias chosen in the app's profile page, else our
+   * phone number, else the first handle.
+   */
   defaultHandle() {
     const chosen = this.q.getSetting.get("active_alias");
-    return chosen && this.isMine(chosen) ? normalizeAddress(chosen) : this.myHandles[0] ?? null;
+    if (chosen && this.isMine(chosen)) return normalizeAddress(chosen);
+    return this.myHandles.find((a) => !a.includes("@")) ?? this.myHandles[0] ?? null;
+  }
+
+  /**
+   * The handle a chat sends from. One-to-one chats always use the default: the handle a chat was
+   * first seen with is arbitrary (whichever of ours the other side, or iCloud's lastAddressedHandle,
+   * named), and iCloud names the email for nearly every chat. A group keeps the handle its members
+   * know us by, since sending from another would look like a different member.
+   */
+  sendingHandle(chat) {
+    if (chat.style === STYLE_GROUP && chat.my_handle && this.isMine(chat.my_handle)) return chat.my_handle;
+    return this.defaultHandle();
   }
 
   isMine(address) {
@@ -107,7 +122,7 @@ export class Model {
   /** Participants to address a send to, including our own sending handle (rustpush wants the whole conversation). */
   sendTarget(chat) {
     const others = this.q.chatParticipants.all(chat.rowid).map((h) => h.address);
-    const me = chat.my_handle && this.isMine(chat.my_handle) ? chat.my_handle : this.defaultHandle();
+    const me = this.sendingHandle(chat);
     if (!me) throw new Error("no own handle yet: the engine is not signed in");
     const participants = [...new Set([...others, me])].map(toUri);
     return { participants, sender: toUri(me), groupId: chat.group_id, groupName: chat.display_name };
@@ -136,7 +151,7 @@ export class Model {
       isArchived: !!chat.is_archived,
       isFiltered: false,
       groupId: chat.group_id ?? "",
-      lastAddressedHandle: chat.my_handle ?? null,
+      lastAddressedHandle: this.sendingHandle(chat),
       properties: null,
     };
     if (withParticipants) json.participants = this.q.chatParticipants.all(chat.rowid).map((h) => this.handleJson(h));
