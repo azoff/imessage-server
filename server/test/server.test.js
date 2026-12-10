@@ -86,7 +86,7 @@ before(async () => {
   proc = spawn(process.execPath, [path.join(here, "..", "src", "main.js")], {
     env: { ...process.env, BB_PASSWORD: PW, IMESSAGE_ENGINE_TOKEN: TOKEN, DATA_DIR: path.join(tmp, "data"),
       ATTACHMENTS_DIR: path.join(tmp, "att"), PORT: String(PORT), INTERNAL_PORT: String(INTERNAL),
-      ENGINE_URL: `http://127.0.0.1:${ENGINE}` },
+      ENGINE_URL: `http://127.0.0.1:${ENGINE}`, TYPING_TIMEOUT_MS: "400" },
     stdio: ["ignore", "inherit", "inherit"],
   });
   for (let i = 0; i < 100; i++) {
@@ -238,6 +238,33 @@ test("typing and read state", async () => {
   assert.equal(engineCalls.findLast((c) => c.path === "/typing").body.typing, true);
   assert.equal((await post(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}/read`)).status, 200);
   await waitFor((e) => e.name === "chat-read-status-changed" && e.data.read === true);
+});
+
+test("typing ends with their message, or times out", async () => {
+  const chat = `iMessage;-;${BOB}`;
+  const shown = (display) => (e) => e.name === "typing-indicator" && e.data.guid === chat && e.data.display === display;
+  const typing = { type: "typing", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], typing: true };
+
+  // Apple sends no "stopped typing" with a message: the message ends it.
+  received.length = 0;
+  await event(typing);
+  await waitFor(shown(true));
+  await event({ type: "message", guid: "TYPED-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "done" });
+  const msg = await waitFor((e) => e.name === "new-message" && e.data.guid === "TYPED-1");
+  const off = received.findIndex(shown(false));
+  assert.ok(off >= 0 && off < received.indexOf(msg), "typing clears before the message shows");
+
+  // Leaving mid-draft: no event at all, so it times out.
+  received.length = 0;
+  await event(typing);
+  await waitFor(shown(true));
+  await waitFor(shown(false), 2000);
+
+  // A message with nobody typing says nothing about typing.
+  received.length = 0;
+  await event({ type: "message", guid: "TYPED-2", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "again" });
+  await waitFor((e) => e.name === "new-message" && e.data.guid === "TYPED-2");
+  assert.equal(received.some((e) => e.name === "typing-indicator"), false);
 });
 
 test("scheduled messages are listed and sent when due", async () => {

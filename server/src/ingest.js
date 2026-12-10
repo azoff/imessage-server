@@ -16,13 +16,15 @@ import { normalizeAddress, STYLE_GROUP } from "./model.js";
 const TAPBACKS = new Set(["love", "like", "dislike", "laugh", "emphasize", "question"]);
 
 export class Ingest {
-  constructor({ db, model, io, attachmentsDir, onState }) {
+  constructor({ db, model, io, attachmentsDir, onState, typingTimeoutMs = 60_000 }) {
     this.db = db;
     this.model = model;
     this.io = io;
     this.attachmentsDir = attachmentsDir;
     this.onState = onState;
     this.lastRenameAt = new Map(); // chat rowid -> newest imported rename's time, this process
+    this.typingTimeoutMs = typingTimeoutMs;
+    this.typers = new Map(); // chat guid -> Map(sender -> expiry timer), this process
     this.q = {
       insMsg: db.prepare(`INSERT INTO message
         (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
@@ -97,13 +99,14 @@ export class Ingest {
   }
 
   message(ev) {
-    const { inserted } = this.insertMessage(ev);
+    const { chat, inserted } = this.insertMessage(ev);
     if (!inserted) return;
     const m = this.model.q.msgByGuid.get(ev.guid);
     for (const a of ev.attachments ?? []) {
       this.q.insAtt.run(a.guid, m.rowid, a.name || "attachment", a.mime || null, a.uti || null, a.size || 0, a.path || null,
         m.is_from_me);
     }
+    if (!m.is_from_me) this.setTyping(chat.guid, ev.sender, false, false);
     this.emitMessage("new-message", ev.guid);
   }
 
@@ -186,7 +189,34 @@ export class Ingest {
   typing(ev) {
     if (this.model.isMine(ev.sender)) return;
     const { chat } = this.model.resolveChat(ev);
-    this.io.emit("typing-indicator", { display: !!ev.typing, guid: chat.guid });
+    this.setTyping(chat.guid, ev.sender, !!ev.typing, true);
+  }
+
+  /**
+   * Apple sends "stopped typing" only when someone clears their draft. Their
+   * message ends it without one, and so does leaving mid-draft: Apple's own
+   * devices time the bubble out. BlueBubbles clients show it until told
+   * otherwise, so we do both here. A chat shows typing while anyone in it is.
+   * `explicit` (an event from Apple) always tells the clients, so a bubble left
+   * over from before a restart still clears; a message or a timeout only tells
+   * them when that changes what they show.
+   */
+  setTyping(chatGuid, sender, on, explicit) {
+    const who = normalizeAddress(sender);
+    const before = this.typers.get(chatGuid)?.size > 0;
+    let typers = this.typers.get(chatGuid);
+    if (typers?.has(who)) clearTimeout(typers.get(who));
+    if (on) {
+      if (!typers) this.typers.set(chatGuid, (typers = new Map()));
+      const timer = setTimeout(() => this.setTyping(chatGuid, sender, false, false), this.typingTimeoutMs);
+      timer.unref?.();
+      typers.set(who, timer);
+    } else if (typers) {
+      typers.delete(who);
+      if (typers.size === 0) this.typers.delete(chatGuid);
+    }
+    const after = this.typers.get(chatGuid)?.size > 0;
+    if (explicit || after !== before) this.io.emit("typing-indicator", { display: after, guid: chatGuid });
   }
 
   /** Someone read our messages in this chat. */

@@ -161,7 +161,8 @@ function applyState(st) {
   if (Array.isArray(st.handles)) model.myHandles = st.handles.map(normalizeAddress);
   console.log(`[engine] state ${st.state}${st.detail ? `: ${st.detail}` : ""} (${model.myHandles.length} handle(s))`);
 }
-ingest = new Ingest({ db, model, io: events, attachmentsDir: ATTACHMENTS_DIR, onState: applyState });
+ingest = new Ingest({ db, model, io: events, attachmentsDir: ATTACHMENTS_DIR, onState: applyState,
+  typingTimeoutMs: Number(env("TYPING_TIMEOUT_MS", "60000")) });
 
 // Pick up the handles on boot (and whenever the engine restarts without telling us).
 async function pollStatus() {
