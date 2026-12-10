@@ -106,7 +106,7 @@ export class Ingest {
       this.q.insAtt.run(a.guid, m.rowid, a.name || "attachment", a.mime || null, a.uti || null, a.size || 0, a.path || null,
         m.is_from_me);
     }
-    if (!m.is_from_me) this.setTyping(chat.guid, ev.sender, false, false);
+    if (!m.is_from_me) this.setTyping(chat.guid, ev.sender, false, true);
     this.emitMessage("new-message", ev.guid);
   }
 
@@ -197,9 +197,9 @@ export class Ingest {
    * message ends it without one, and so does leaving mid-draft: Apple's own
    * devices time the bubble out. BlueBubbles clients show it until told
    * otherwise, so we do both here. A chat shows typing while anyone in it is.
-   * `explicit` (an event from Apple) always tells the clients, so a bubble left
-   * over from before a restart still clears; a message or a timeout only tells
-   * them when that changes what they show.
+   * `explicit` (an event from Apple, or their message) always tells the
+   * clients, so a bubble left over from before a restart still clears; a
+   * timeout only tells them when that changes what they show.
    */
   setTyping(chatGuid, sender, on, explicit) {
     const who = normalizeAddress(sender);

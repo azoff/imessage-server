@@ -232,7 +232,7 @@ test("tapbacks, edits and unsends", async () => {
 
 test("typing and read state", async () => {
   await event({ type: "typing", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], typing: true });
-  const t = await waitFor((e) => e.name === "typing-indicator");
+  const t = await waitFor((e) => e.name === "typing-indicator" && e.data.display);
   assert.deepEqual(t.data, { display: true, guid: `iMessage;-;${BOB}` });
   assert.equal((await post(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}/typing`)).status, 200);
   assert.equal(engineCalls.findLast((c) => c.path === "/typing").body.typing, true);
@@ -260,11 +260,11 @@ test("typing ends with their message, or times out", async () => {
   await waitFor(shown(true));
   await waitFor(shown(false), 2000);
 
-  // A message with nobody typing says nothing about typing.
+  // A message still clears a bubble the server has forgotten (it restarted).
   received.length = 0;
   await event({ type: "message", guid: "TYPED-2", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "again" });
   await waitFor((e) => e.name === "new-message" && e.data.guid === "TYPED-2");
-  assert.equal(received.some((e) => e.name === "typing-indicator"), false);
+  assert.ok(received.some(shown(false)));
 });
 
 test("scheduled messages are listed and sent when due", async () => {
