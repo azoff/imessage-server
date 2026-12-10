@@ -13,6 +13,11 @@ get-version-info this proxy swaps the relay iPhone's serial_number and
 unique_device_id for a synthetic iMac13,1-style pair, kept per relay device in
 a registry file. Everything else passes through unchanged.
 
+Validation Relay ignores every other command (activate, sign-data), and the
+relay drops the phone when it doesn't answer one within 60 s. So any command
+outside ALLOWED_COMMANDS gets an immediate 401, as from Beeper's hosted relay,
+and never reaches the phone.
+
 Apple activates each serial once: an identity in the registry must never change,
 be reused or be deleted. The registry is a JSON object keyed by the relay
 device's real unique_device_id:
@@ -31,6 +36,7 @@ Env:
   ALLOWED_CODES  comma-separated relay codes to serve; any other gets 403.
                  Required unless ALLOW_ANY_CODE=1.
   REGISTRY_PATH  default /data/registry.json
+  ALLOWED_COMMANDS  default get-version-info,get-validation-data
   STAGE          rewrite (default) | passthrough
   BIND / PORT    default 0.0.0.0:8080
 
@@ -123,6 +129,8 @@ class Config:
         self.allow_any = env.get("ALLOW_ANY_CODE") == "1"
         if not self.codes and not self.allow_any:
             raise SystemExit("ALLOWED_CODES must list the relay codes to serve (or set ALLOW_ANY_CODE=1)")
+        self.commands = {c.strip() for c in env.get("ALLOWED_COMMANDS", "get-version-info,get-validation-data").split(",")
+                         if c.strip()}
         self.stage = env.get("STAGE", "rewrite")
         if self.stage not in ("rewrite", "passthrough"):
             raise SystemExit("STAGE must be rewrite or passthrough")
@@ -162,7 +170,10 @@ def make_handler(cfg):
             if not cfg.code_allowed(self.headers.get("Authorization", "")):
                 log("relay code not allowed -> 403")
                 return self.reply(403, b"not permitted")
-            command = self.path[len(PREFIX):]
+            command = self.path[len(PREFIX):].split("?")[0].strip("/")
+            if command not in cfg.commands:
+                log(f"{command}: 401, not sent to the relay iPhone")
+                return self.reply(401)
             engine = self.headers.get("User-Agent") is None and self.headers.get("Content-Type") is None
 
             req = urllib.request.Request(cfg.upstream + self.path, data=body, method="POST")

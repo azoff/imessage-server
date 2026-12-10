@@ -64,9 +64,11 @@ class Config(
     val attachmentsDir: File = File(env("ATTACHMENTS_DIR", "/attachments")),
     /**
      * The registration relay (Beeper's registration-relay protocol) that the iPhone running
-     * Validation Relay connects to. https only. It must answer the commands Validation Relay
-     * ignores (activate, sign-data) with an immediate 401, as Beeper's hosted relay does, or
-     * the backend waits on them and the relay drops the iPhone (README, "Relay").
+     * Validation Relay connects to: https, or http on a private network (relay-proxy). It must
+     * answer the commands Validation Relay ignores (activate, sign-data) with an immediate 401,
+     * as Beeper's hosted relay and relay-proxy do, or the backend waits on them and the relay
+     * drops the iPhone (README, "Relay"). Only used at sign-in: the registration saves it (host
+     * in session/hw_info.plist), and every later validation-data fetch uses the saved one.
      */
     val relayHost: String = env("RELAY_HOST").trimEnd('/'),
     val relayCode: String = env("RELAY_CODE"),
@@ -84,7 +86,7 @@ class Config(
     /** The marker's name before 0.1.0; renamed on start. */
     val legacySignedInMarker get() = File(dataDir, "nuc-signed-in")
     init {
-        require(relayHost.startsWith("https://")) { "RELAY_HOST must be an https:// relay URL" }
+        require(relayHost.startsWith("https://") || relayHost.startsWith("http://")) { "RELAY_HOST must be an http(s):// relay URL" }
         require(token.length >= 24) { "IMESSAGE_ENGINE_TOKEN must be 24+ characters" }
     }
 }

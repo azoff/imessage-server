@@ -125,7 +125,10 @@ class RelayProxyTest(unittest.TestCase):
         self.assertEqual(self.post("get-validation-data", body=b"{}"), (200, b'{"data":"dmFsaWRhdGlvbg=="}'))
         self.assertEqual(FakeRelay.calls[-1]["headers"]["Authorization"], "Bearer CODE-1")
         self.assertEqual(FakeRelay.calls[-1]["body"], b"{}")
-        self.assertEqual(self.post("sign-data")[0], 401)
+        calls = len(FakeRelay.calls)
+        for command in ("sign-data", "activate"):
+            self.assertEqual(self.post(command)[0], 401)
+        self.assertEqual(len(FakeRelay.calls), calls)  # never reach the relay iPhone
 
     def test_unknown_codes_and_paths_are_refused(self):
         self.assertEqual(self.post("get-version-info", code="SOMEONE-ELSE")[0], 403)

@@ -64,7 +64,8 @@ It needs Messages in iCloud turned on for the Apple ID.
   message, serves the BlueBubbles REST API and socket.io events, runs
   scheduled messages and sends Firebase pushes.
 - **relay-proxy** (`relay-proxy/`) sits between the engine and the
-  registration relay. Apple's activation now refuses iPhone identities from
+  registration relay. It answers the commands Validation Relay ignores with
+  an immediate 401, so the relay never drops the iPhone. Apple's activation now refuses iPhone identities from
   software but takes Mac ones, so it gives the engine a stable iMac-style
   serial and device id for the relay iPhone, kept in `/data/registry.json`.
   Everything else passes through, and only the relay codes in
@@ -90,9 +91,9 @@ out first.
   over HTTPS. The relay must answer `activate` and `sign-data`, which
   Validation Relay ignores, with an immediate 401, as Beeper's hosted relay
   does. Otherwise the backend waits on them until the relay drops the iPhone.
-  Beeper's hosted relay, or your own with a small filter in front, both work.
-  Point `relay-proxy`'s `UPSTREAM` at it and the engine's `RELAY_HOST` at
-  `relay-proxy`.
+  Beeper's hosted relay works, or run your own behind `relay-proxy`, which
+  does that. Point `relay-proxy`'s `UPSTREAM` at the relay and the engine's
+  `RELAY_HOST` at `http://relay-proxy:8080` on the private network.
 - Optional: an Android phone with your SIM, to register the phone number.
 - Optional: a Firebase project, for push to the BlueBubbles app.
 
@@ -104,7 +105,7 @@ out first.
    | --- | --- |
    | `BB_PASSWORD` | the clients' password, 24+ characters. Letters and digits keep it URL-safe: `openssl rand -base64 48 \| tr -dc A-Za-z0-9 \| head -c 40` |
    | `IMESSAGE_ENGINE_TOKEN` | a second secret, shared by the two containers only |
-   | `RELAY_HOST` | your registration relay's https URL |
+   | `RELAY_HOST` | your registration relay's URL: https, or http to `relay-proxy` on the private network. Saved into the registration at sign-in (below) |
    | `RELAY_CODE` | the code Validation Relay shows on the iPhone |
    | `HISTORY_DAYS` | optional: how far back the iCloud history import reaches by default (365; 0 = everything). The setup page can change it per run |
 
@@ -118,6 +119,11 @@ out first.
 The engine keeps its registration in its `/data` volume. **Never delete it:**
 signing in again registers a new device. To start over on purpose, stop the
 engine and move `/data/session` aside.
+
+The registration also keeps the relay URL it signed in with (`host` in
+`/data/session/hw_info.plist`): every later validation-data fetch uses that
+one, not `RELAY_HOST`. To move the relay, stop the engine, back up that file,
+change the `host` string, update `RELAY_HOST` to match, and start it again.
 
 ### Phone number
 
