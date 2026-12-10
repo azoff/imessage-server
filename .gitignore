@@ -2,3 +2,4 @@ node_modules/
 build/
 *.apk
 .env
+__pycache__/

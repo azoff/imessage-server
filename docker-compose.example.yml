@@ -17,6 +17,18 @@ services:
       - ./data/attachments:/attachments
     networks: [imessage]
 
+  # Optional: the engine's RELAY_HOST, in front of your registration relay (README).
+  # Serve it over https and set RELAY_HOST to that URL.
+  # relay-proxy:
+  #   image: ghcr.io/azoff/imessage-relay-proxy:0.5.0
+  #   restart: unless-stopped
+  #   environment:
+  #     - UPSTREAM=${RELAY_UPSTREAM:?}                # your registration-relay (with its 401 filter)
+  #     - ALLOWED_CODES=${RELAY_CODE:?}
+  #   volumes:
+  #     # registry.json: the relay iPhone's identity. Never delete it.
+  #     - ./data/relay:/data
+
   imessage-server:
     image: ghcr.io/azoff/imessage-server:0.1.0
     restart: unless-stopped

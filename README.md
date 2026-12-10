@@ -49,9 +49,9 @@ It needs Messages in iCloud turned on for the Apple ID.
   curl, bots)                           socket.io, SQLite,  backend: APNs, IDS,
                                         Firebase push)      MMCS, FaceTime)
                                                                  │
-                                       registration relay ◀──────┘ validation data
-                                                 ▲
-                                    an iPhone running Validation Relay
+                     registration relay ◀── relay-proxy ◀────────┘ identity,
+                               ▲                                   validation data
+                  an iPhone running Validation Relay
 ```
 
 - **imessage-engine** (`engine/`) hosts the
@@ -63,6 +63,13 @@ It needs Messages in iCloud turned on for the Apple ID.
 - **imessage-server** (`server/`) is what clients talk to. It stores every
   message, serves the BlueBubbles REST API and socket.io events, runs
   scheduled messages and sends Firebase pushes.
+- **relay-proxy** (`relay-proxy/`) sits between the engine and the
+  registration relay. Apple's activation now refuses iPhone identities from
+  software but takes Mac ones, so it gives the engine a stable iMac-style
+  serial and device id for the relay iPhone, kept in `/data/registry.json`.
+  Everything else passes through, and only the relay codes in
+  `ALLOWED_CODES` are served. **Never delete the registry:** Apple activates
+  each serial once.
 - **phone-setup** (`phone-setup/`) is a small Android app that registers your
   phone number from the phone that has the SIM.
 
@@ -75,7 +82,7 @@ out first.
 
 ## Requirements
 
-- Docker with Compose, on an always-on x86-64 Linux host. The two containers use about 200 MB of RAM.
+- Docker with Compose, on an always-on x86-64 Linux host. The containers use about 200 MB of RAM.
 - A public HTTPS hostname for the server, behind a TLS proxy that passes
   websockets and allows uploads (100 MB is plenty).
 - A jailbroken or TrollStore-capable iPhone running Validation Relay, connected
@@ -84,6 +91,8 @@ out first.
   Validation Relay ignores, with an immediate 401, as Beeper's hosted relay
   does. Otherwise the backend waits on them until the relay drops the iPhone.
   Beeper's hosted relay, or your own with a small filter in front, both work.
+  Point `relay-proxy`'s `UPSTREAM` at it and the engine's `RELAY_HOST` at
+  `relay-proxy`.
 - Optional: an Android phone with your SIM, to register the phone number.
 - Optional: a Firebase project, for push to the BlueBubbles app.
 
