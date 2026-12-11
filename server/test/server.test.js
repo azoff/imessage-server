@@ -86,7 +86,7 @@ before(async () => {
   proc = spawn(process.execPath, [path.join(here, "..", "src", "main.js")], {
     env: { ...process.env, BB_PASSWORD: PW, IMESSAGE_ENGINE_TOKEN: TOKEN, DATA_DIR: path.join(tmp, "data"),
       ATTACHMENTS_DIR: path.join(tmp, "att"), PORT: String(PORT), INTERNAL_PORT: String(INTERNAL),
-      ENGINE_URL: `http://127.0.0.1:${ENGINE}`, TYPING_TIMEOUT_MS: "400" },
+      ENGINE_URL: `http://127.0.0.1:${ENGINE}`, TYPING_TIMEOUT_MS: "400", CLEAR_ERRORS_DELAY_MS: "600000" },
     stdio: ["ignore", "inherit", "inherit"],
   });
   for (let i = 0; i < 100; i++) {
@@ -265,6 +265,37 @@ test("typing ends with their message, or times out", async () => {
   await event({ type: "message", guid: "TYPED-2", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "again" });
   await waitFor((e) => e.name === "new-message" && e.data.guid === "TYPED-2");
   assert.ok(received.some(shown(false)));
+});
+
+test("an upload to a chat that doesn't exist leaves no file behind", async () => {
+  const form = new FormData();
+  form.append("chatGuid", "iMessage;-;nobody@example.com");
+  form.append("attachment", new Blob([Buffer.alloc(1024)], { type: "video/mp4" }), "clip.mp4");
+  const r = await fetch(`${base}/api/v1/message/attachment?guid=${PW}`, { method: "POST", body: form });
+  assert.equal(r.status, 404);
+  assert.deepEqual(fs.readdirSync(path.join(tmp, "att", "incoming-uploads")), []);
+});
+
+test("error reports only fail a message from our own devices, before delivery", async () => {
+  const chat = `iMessage;-;${BOB}`;
+  const send = async (text) => (await (await post("/api/v1/message/text", { chatGuid: chat, message: text, tempGuid: text })).json()).data.guid;
+  const errorOf = async (guid) => (await (await get(`/api/v1/message/${guid}`)).json()).data.error;
+  const report = (guid, sender, fromMe) => event({ type: "send-failed", guid: `E-${guid}-${fromMe}`, sender, fromMe,
+    participants: [`tel:${BOB}`, `tel:${ME}`], target: guid, detail: "status 4" });
+
+  // A recipient's device complaining: the message still went out.
+  const a = await send("err-a");
+  await report(a, `tel:${BOB}`, false);
+  // One of ours, before delivery: that's a failure, and a later delivery clears it.
+  const b = await send("err-b");
+  await report(b, `tel:${ME}`, true);
+  assert.equal(await errorOf(a), 0);
+  assert.equal(await errorOf(b), 4);
+  await event({ type: "delivered", guid: `D-${b}`, sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: b });
+  await waitFor((e) => e.name === "updated-message" && e.data.guid === b && e.data.error === 0);
+  // One of ours, after delivery: ignored.
+  await report(b, `tel:${ME}`, true);
+  assert.equal(await errorOf(b), 0);
 });
 
 test("scheduled messages are listed and sent when due", async () => {

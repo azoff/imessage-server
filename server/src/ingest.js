@@ -42,7 +42,7 @@ export class Ingest {
       insCloudAtt: db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing, ck_record)
         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?) ON CONFLICT(guid) DO NOTHING`),
       setChatReadUpTo: db.prepare("UPDATE chat SET last_read_at = MAX(COALESCE(last_read_at, 0), ?) WHERE rowid = ?"),
-      setDelivered: db.prepare("UPDATE message SET date_delivered = ?, date_updated = ? WHERE guid = ? AND date_delivered IS NULL"),
+      setDelivered: db.prepare("UPDATE message SET date_delivered = ?, error = 0, date_updated = ? WHERE guid = ? AND date_delivered IS NULL"),
       setReadUpTo: db.prepare(`UPDATE message SET date_read = ?, date_updated = ?
         WHERE chat_rowid = ? AND is_from_me = 1 AND date_read IS NULL AND date_created <= ?`),
       setEdited: db.prepare("UPDATE message SET text = ?, date_edited = ?, summary_info = ?, date_updated = ? WHERE guid = ?"),
@@ -264,8 +264,35 @@ export class Ingest {
     if (inserted) this.emitMessage("new-message", ev.guid);
   }
 
+  /**
+   * A device reported it couldn't take one of our messages. Recipients' devices
+   * send these all the time (a stale key, an old iPad) while the message still
+   * arrives, so, like OpenBubbles, it only counts when it comes from one of our
+   * own devices and the message hasn't been delivered.
+   */
   sendFailed(ev) {
+    const m = this.model.q.msgByGuid.get(ev.target);
+    if (!m || !m.is_from_me) return;
+    const ours = ev.fromMe ?? (ev.sender ? this.model.isMine(ev.sender) : true);
+    if (!ours || m.date_delivered) return;
     if (this.q.setError.run(ev.code || 4, Date.now(), ev.target).changes > 0) this.emitMessage("updated-message", ev.target);
+  }
+
+  /**
+   * Before 0.5.4 every error report marked a message failed (error 4), so many
+   * delivered messages show a red mark. Clears those marks once, telling the
+   * clients. Returns how many it cleared.
+   */
+  clearOldSendErrors() {
+    if (this.model.q.getSetting.get("cleared_send_errors_0_5_4")) return 0;
+    const guids = this.db.prepare("SELECT guid FROM message WHERE is_from_me = 1 AND error = 4").pluck().all();
+    const now = Date.now();
+    for (const guid of guids) {
+      this.q.setError.run(0, now, guid);
+      this.emitMessage("updated-message", guid);
+    }
+    this.model.q.putSetting.run("cleared_send_errors_0_5_4", String(now));
+    return guids.length;
   }
 
   /** Drops every imported message (and chats left empty), before an import starts over. */

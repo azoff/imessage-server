@@ -419,8 +419,11 @@ class Engine(private val cfg: Config) {
             when (event) {
                 is PushEvent.Message -> toEvent(event.v1)
                 is PushEvent.FaceTime -> faceTimeEvent(event.v1)
-                is PushEvent.SendConfirm -> event.error?.let {
-                    JSONObject().put("type", "send-failed").put("target", event.uuid).put("detail", it)
+                // The send already succeeded; this is the follow-up delivery to the rest of the
+                // devices, and an error here doesn't mean the message failed (OpenBubbles ignores it too).
+                is PushEvent.SendConfirm -> {
+                    event.error?.let { log("send ${event.uuid}: follow-up delivery reported: $it") }
+                    null
                 }
                 is PushEvent.RegistrationState -> {
                     (event.v1 as? RegisterState.Failed)?.let { log("IDS registration failed: ${it.error}") }
@@ -506,7 +509,8 @@ class Engine(private val cfg: Config) {
         is PushChatMessage.Delivered -> base("delivered", inst).put("target", inst.id)
         is PushChatMessage.RenameMessage -> base("rename", inst).put("name", m.v1.newName)
         is PushChatMessage.ChangeParticipants -> base("participants", inst).put("newParticipants", JSONArray(m.v1.newParticipants))
-        is PushChatMessage.Error -> JSONObject().put("type", "send-failed").put("target", m.v1.forUuid).put("detail", m.v1.statusStr)
+        // A device reporting it couldn't take a message. fromMe: one of ours (the server decides what counts).
+        is PushChatMessage.Error -> base("send-failed", inst).put("target", m.v1.forUuid).put("detail", m.v1.statusStr)
         else -> null
     }
 

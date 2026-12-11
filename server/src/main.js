@@ -163,6 +163,11 @@ function applyState(st) {
 }
 ingest = new Ingest({ db, model, io: events, attachmentsDir: ATTACHMENTS_DIR, onState: applyState,
   typingTimeoutMs: Number(env("TYPING_TIMEOUT_MS", "60000")) });
+// Once, and late enough that the clients have reconnected to hear it.
+setTimeout(() => {
+  const n = ingest.clearOldSendErrors();
+  if (n) console.log(`[ingest] cleared ${n} stale send error mark(s)`);
+}, Number(env("CLEAR_ERRORS_DELAY_MS", "45000"))).unref();
 
 // Pick up the handles on boot (and whenever the engine restarts without telling us).
 async function pollStatus() {
