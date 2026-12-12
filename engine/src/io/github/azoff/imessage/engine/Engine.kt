@@ -436,7 +436,31 @@ class Engine(private val cfg: Config) {
             null
         }
         if (body != null && !deliver(body)) return // unacked: the journal redelivers it
+        if (event is PushEvent.Message) {
+            scope.launch { runCatching { acknowledge(event.v1) }.onFailure { log("delivery receipt for ${event.v1.id}: $it") } }
+        }
         pipeline.ack(id)
+    }
+
+    /**
+     * Tells the sender's device the message arrived, as Apple's clients (and OpenBubbles'
+     * ReceiptSender.markCertified) do: certify the delivery when the message asks for that,
+     * else send a Delivered receipt to the sender's device. Without it the sender never sees
+     * "Delivered", and an iPhone with Send as Text Message on resends the message as an SMS.
+     */
+    private suspend fun acknowledge(inst: MessageInst) {
+        val s = session ?: return
+        val sender = inst.sender ?: return
+        if (handles.any { plain(it).equals(plain(sender), true) }) return // from my own devices
+        inst.certifiedContext?.let { certifyDelivery(s, it, inst.sendDelivered); return }
+        if (!inst.sendDelivered) return
+        val conv = inst.conversation
+        // Answer from the handle the message was sent to.
+        val mine = conv?.participants?.firstOrNull { p -> handles.any { plain(it).equals(plain(p), true) } }
+            ?: handles.firstOrNull() ?: return
+        val receipt = newMsg(ConversationData(listOf(sender), conv?.cvName, conv?.senderGuid, null), mine, PushChatMessage.Delivered)
+            .copy(id = inst.id, target = inst.target)
+        sendMessage(s, receipt)
     }
 
     private suspend fun deliver(body: JSONObject): Boolean {
