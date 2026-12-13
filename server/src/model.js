@@ -35,7 +35,12 @@ export class Model {
       handleById: db.prepare("SELECT * FROM handle WHERE rowid = ?"),
       insHandle: db.prepare("INSERT INTO handle (address) VALUES (?) ON CONFLICT(address) DO NOTHING"),
       chatByGuid: db.prepare("SELECT * FROM chat WHERE guid = ?"),
-      chatByGroupId: db.prepare("SELECT * FROM chat WHERE group_id = ?"),
+      chatByGroupIdOnly: db.prepare("SELECT * FROM chat WHERE group_id = ?"),
+      chatByGroupAlias: db.prepare("SELECT c.* FROM chat c JOIN chat_group_alias a ON a.chat_rowid = c.rowid WHERE a.group_id = ?"),
+      groupsWithMember: db.prepare(`SELECT c.*, (SELECT MAX(date_created) FROM message WHERE chat_rowid = c.rowid) last
+        FROM chat c JOIN chat_handle ch ON ch.chat_rowid = c.rowid WHERE c.style = 43 AND ch.handle_rowid = ?`),
+      addGroupAlias: db.prepare("INSERT OR REPLACE INTO chat_group_alias (group_id, chat_rowid) VALUES (?, ?)"),
+      setGroupId: db.prepare("UPDATE chat SET group_id = ?, my_handle = COALESCE(?, my_handle) WHERE rowid = ?"),
       chatById: db.prepare("SELECT * FROM chat WHERE rowid = ?"),
       chatParticipants: db.prepare(
         "SELECT h.* FROM handle h JOIN chat_handle ch ON ch.handle_rowid = h.rowid WHERE ch.chat_rowid = ? ORDER BY h.address"),
@@ -86,14 +91,18 @@ export class Model {
    * keyed by the other address; groups by Apple's group id (sender_guid), or,
    * without one, by a hash of the other participants.
    */
-  resolveChat({ participants = [], groupId = null, groupName = null, sender = null, group = false, chatIdentifier = null }) {
+  resolveChat({ participants = [], groupId = null, groupName = null, sender = null, group = false, chatIdentifier = null,
+    timestamp = null }) {
     const all = [...new Set(participants.map(normalizeAddress).filter(Boolean))];
     const others = all.filter((a) => !this.isMine(a));
     const mine = all.find((a) => this.isMine(a)) ?? (sender && this.isMine(sender) ? normalizeAddress(sender) : null)
       ?? this.defaultHandle();
     // A known group stays that group even if it has shrunk to one other member. A message marked as a
     // group's (history) stays in that group even when no other member is known: never the self-chat.
-    const known = groupId ? this.q.chatByGroupId.get(groupId) : null;
+    let known = groupId ? this.chatByGroupId(groupId) : null;
+    // A one-to-one message carries a group id too: only a group message looks for its twin.
+    if (groupId && !known && (others.length > 1 || group)) known = this.twinGroup(others, groupName);
+    if (known && groupId) this.followGroupId(known, groupId, mine, timestamp);
     if (known || others.length > 1 || (group && (others.length > 0 || groupId))) {
       const id = groupId || "chat" + createHash("sha256").update(others.sort().join(",")).digest("hex").slice(0, 16);
       let chat = known || this.q.chatByGuid.get(`iMessage;+;${id}`);
@@ -117,6 +126,39 @@ export class Model {
       this.q.linkHandle.run(chat.rowid, this.handle(other).rowid);
     }
     return { chat };
+  }
+
+  chatByGroupId(groupId) {
+    return this.q.chatByGroupIdOnly.get(groupId) ?? this.q.chatByGroupAlias.get(groupId) ?? null;
+  }
+
+  /** The group chat with exactly these other members and this name (Apple sends a named group's name with each message). */
+  twinGroup(others, groupName) {
+    const want = new Set(others.map((a) => this.handle(a).rowid));
+    const [first] = want;
+    const candidates = this.q.groupsWithMember.all(first)
+      .filter((c) => (c.display_name ?? null) === (groupName || null))
+      .filter((c) => {
+        const have = this.q.chatParticipants.all(c.rowid).map((h) => h.rowid);
+        return have.length === want.size && have.every((r) => want.has(r));
+      })
+      .sort((a, b) => (b.last ?? 0) - (a.last ?? 0));
+    return candidates[0] ?? null;
+  }
+
+  /**
+   * A group message under another of the chat's group ids: remember the id, and when the message
+   * is the newest, send under it from now on (with the handle it addressed us by), as the
+   * members' devices now do.
+   */
+  followGroupId(chat, groupId, mine, timestamp) {
+    if (chat.group_id === groupId) return;
+    this.q.addGroupAlias.run(groupId, chat.rowid);
+    const last = this.q.lastMsg.get(chat.rowid)?.date_created ?? 0;
+    if (timestamp != null && timestamp < last) return;
+    if (chat.group_id) this.q.addGroupAlias.run(chat.group_id, chat.rowid);
+    this.q.setGroupId.run(groupId, mine && this.isMine(mine) ? mine : null, chat.rowid);
+    Object.assign(chat, this.q.chatById.get(chat.rowid));
   }
 
   /** Participants to address a send to, including our own sending handle (rustpush wants the whole conversation). */

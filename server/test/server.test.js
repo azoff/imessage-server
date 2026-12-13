@@ -186,6 +186,46 @@ test("a group message makes a group chat keyed by its group id", async () => {
   assert.equal(ev.data.chats[0].participants.length, 2);
 });
 
+test("a group that changes group id stays one chat, and sends under the newest id", async () => {
+  const members = [`tel:${BOB}`, `mailto:${CAROL}`, `tel:${ME}`];
+  await event({ type: "message", guid: "T-1", sender: `tel:${BOB}`, groupId: "TWIN-OLD", participants: members, text: "old id", timestamp: 1000 });
+  await waitFor((e) => e.name === "new-message" && e.data.guid === "T-1");
+  await event({ type: "message", guid: "T-2", sender: `mailto:${CAROL}`, groupId: "TWIN-NEW", participants: members, text: "new id", timestamp: 2000 });
+  const ev = await waitFor((e) => e.name === "new-message" && e.data.guid === "T-2");
+  assert.equal(ev.data.chats[0].guid, "iMessage;+;TWIN-OLD");
+  assert.equal(ev.data.chats[0].groupId, "TWIN-NEW");
+  // a late message under the old id joins the same chat without switching back
+  await event({ type: "message", guid: "T-3", sender: `tel:${BOB}`, groupId: "TWIN-OLD", participants: members, text: "late", timestamp: 1500 });
+  const late = await waitFor((e) => e.name === "new-message" && e.data.guid === "T-3");
+  assert.equal(late.data.chats[0].guid, "iMessage;+;TWIN-OLD");
+  assert.equal(late.data.chats[0].groupId, "TWIN-NEW");
+  // a group with another member is another chat
+  await event({ type: "message", guid: "T-4", sender: `tel:${BOB}`, groupId: "TWIN-OTHER", participants: [...members, "tel:+15555550177"], text: "x", timestamp: 3000 });
+  const other = await waitFor((e) => e.name === "new-message" && e.data.guid === "T-4");
+  assert.equal(other.data.chats[0].guid, "iMessage;+;TWIN-OTHER");
+});
+
+test("startup merges groups already split by a group id change", async () => {
+  const { openDb } = await import("../src/db.js");
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "twins-"));
+  let db = openDb(path.join(dir, "t.db"));
+  db.exec(`INSERT INTO handle (rowid, address) VALUES (1, '+15555550101'), (2, '+15555550102'), (3, '+15555550103');
+    INSERT INTO chat (rowid, guid, identifier, group_id, style) VALUES (1, 'iMessage;+;A', 'A', 'A', 43), (2, 'iMessage;+;B', 'B', 'B', 43),
+      (3, 'iMessage;+;C', 'C', 'C', 43), (4, 'iMessage;+;D', 'D', 'D', 43);
+    INSERT INTO chat_handle VALUES (1, 1), (1, 2), (2, 1), (2, 2), (3, 1), (3, 2), (3, 3), (4, 1), (4, 2);
+    UPDATE chat SET display_name = 'Named' WHERE rowid = 4;
+    INSERT INTO message (guid, chat_rowid, is_from_me, date_created, date_updated) VALUES
+      ('a1', 1, 0, 100, 100), ('a2', 1, 1, 200, 200), ('b1', 2, 0, 300, 300), ('c1', 3, 0, 400, 400), ('d1', 4, 0, 500, 500);`);
+  db.close();
+  db = openDb(path.join(dir, "t.db"));
+  const chats = db.prepare("SELECT rowid, group_id FROM chat ORDER BY rowid").all();
+  assert.deepEqual(chats.map((c) => c.rowid), [2, 3, 4]); // A merged into B (newer); C has another member; D has a name
+  assert.deepEqual(db.prepare("SELECT guid FROM message WHERE chat_rowid = 2 ORDER BY guid").pluck().all(), ["a1", "a2", "b1"]);
+  assert.equal(db.prepare("SELECT chat_rowid FROM chat_group_alias WHERE group_id = 'A'").pluck().get(), 2);
+  db.close();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
 test("sending text goes through the engine and echoes with tempGuid", async () => {
   const res = await post("/api/v1/message/text", { chatGuid: `iMessage;-;${BOB}`, tempGuid: "temp-1", message: "hello back",
     method: "private-api" });

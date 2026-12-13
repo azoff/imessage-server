@@ -20,6 +20,10 @@ CREATE TABLE IF NOT EXISTS chat (
   is_archived  INTEGER NOT NULL DEFAULT 0,
   last_read_at INTEGER                      -- ms; null = has unread
 );
+CREATE TABLE IF NOT EXISTS chat_group_alias (       -- other group ids a group chat has been sent under
+  group_id   TEXT PRIMARY KEY,
+  chat_rowid INTEGER NOT NULL REFERENCES chat(rowid) ON DELETE CASCADE
+);
 CREATE TABLE IF NOT EXISTS chat_handle (
   chat_rowid   INTEGER NOT NULL REFERENCES chat(rowid) ON DELETE CASCADE,
   handle_rowid INTEGER NOT NULL REFERENCES handle(rowid),
@@ -133,5 +137,42 @@ export function openDb(path) {
     // 0.2.0 imported without marking: those rows were stored long after they were sent.
     db.exec("UPDATE message SET imported = 1 WHERE date_updated - date_created > 86400000");
   }
+  mergeTwinGroups(db);
   return db;
+}
+
+/**
+ * Group chats with exactly the same other members and the same name are one conversation that
+ * changed group id (a member's device started a new one). Apple's apps show them as one thread;
+ * so do we: messages move to the most recently active chat, which keeps its id, and the other
+ * ids become its aliases. Idempotent.
+ */
+export function mergeTwinGroups(db) {
+  const groups = db.prepare(`SELECT c.rowid, c.group_id, c.display_name, c.last_read_at,
+      (SELECT group_concat(handle_rowid) FROM (SELECT handle_rowid FROM chat_handle WHERE chat_rowid = c.rowid ORDER BY 1)) members,
+      (SELECT MAX(date_created) FROM message WHERE chat_rowid = c.rowid) last
+    FROM chat c WHERE c.style = 43`).all();
+  const sets = new Map();
+  for (const g of groups) {
+    if (!g.members) continue;
+    const key = `${g.members}|${g.display_name ?? ""}`;
+    sets.set(key, [...(sets.get(key) ?? []), g]);
+  }
+  const merge = db.transaction((keep, twins) => {
+    for (const t of twins) {
+      db.prepare("UPDATE message SET chat_rowid = ? WHERE chat_rowid = ?").run(keep.rowid, t.rowid);
+      db.prepare("UPDATE chat_group_alias SET chat_rowid = ? WHERE chat_rowid = ?").run(keep.rowid, t.rowid);
+      if (t.group_id) db.prepare("INSERT OR REPLACE INTO chat_group_alias (group_id, chat_rowid) VALUES (?, ?)").run(t.group_id, keep.rowid);
+      db.prepare("UPDATE chat SET last_read_at = MAX(COALESCE(last_read_at, 0), ?) WHERE rowid = ?").run(t.last_read_at ?? 0, keep.rowid);
+      db.prepare("DELETE FROM chat WHERE rowid = ?").run(t.rowid);
+    }
+  });
+  let merged = 0;
+  for (const set of sets.values()) {
+    if (set.length < 2) continue;
+    set.sort((a, b) => (b.last ?? 0) - (a.last ?? 0));
+    merge(set[0], set.slice(1));
+    merged += set.length - 1;
+  }
+  return merged;
 }
