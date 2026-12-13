@@ -106,7 +106,6 @@ export class Fcm {
 
   async push(type, data) {
     if (!this.enabled || !PUSHED.has(type)) return;
-    if (type === "new-message" && data?.isFromMe) return; // the sender's own clients already have it
     const devices = this.db.prepare("SELECT identifier FROM fcm_device").all();
     if (!devices.length) return;
     let token;

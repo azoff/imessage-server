@@ -86,12 +86,16 @@ test("a registered device gets a push per inbound message; a dead token is dropp
   assert.deepEqual(sent.map((s) => s.msg.token), ["good-token"]);
 });
 
-test("our own echoes and typing are not pushed", async () => {
+test("typing is not pushed; our own sent messages are, for our other clients", async () => {
   sent.length = 0;
   await event({ type: "typing", sender: "tel:+15555550123", participants: ["tel:+15555550123", "tel:+15555550100"], typing: true });
-  await event({ type: "message", guid: "P-3", sender: "tel:+15555550100", fromMe: true, participants: ["tel:+15555550123", "tel:+15555550100"], text: "mine" });
   await new Promise((r) => setTimeout(r, 400));
   assert.equal(sent.length, 0);
+  await event({ type: "message", guid: "P-3", sender: "tel:+15555550100", fromMe: true, participants: ["tel:+15555550123", "tel:+15555550100"], text: "mine" });
+  await until(() => sent.length >= 1);
+  const d = JSON.parse(sent[0].msg.data.data);
+  assert.equal(d.guid, "P-3");
+  assert.equal(d.isFromMe, true);
 });
 
 test("big payloads are trimmed under FCM's limit", async () => {
