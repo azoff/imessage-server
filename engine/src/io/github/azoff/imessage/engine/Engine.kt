@@ -596,7 +596,7 @@ class Engine(private val cfg: Config) {
         }
         val normal = NormalMessage(parts, b.optString("effect").ifBlank { null }, b.optString("replyGuid").ifBlank { null },
             b.optString("replyPart").ifBlank { null }, MessageType.IMessage, b.optString("subject").ifBlank { null },
-            null, null, false, null, null)
+            null, null, b.optBoolean("voice", false), null, null)
         val inst = send(b, PushChatMessage.Message(normal))
         return JSONObject().put("guid", inst.id).put("timestamp", inst.sentTimestamp.toLong())
     }
@@ -727,7 +727,7 @@ fun utiFor(mime: String): String = when {
     mime == "image/gif" -> "com.compuserve.gif"
     mime == "video/mp4" -> "public.mpeg-4"
     mime == "video/quicktime" -> "com.apple.quicktime-movie"
-    mime == "audio/mp4" || mime == "audio/x-m4a" -> "public.mpeg-4-audio"
+    mime == "audio/mp4" || mime == "audio/x-m4a" || mime == "audio/m4a" -> "public.mpeg-4-audio"
     mime == "application/pdf" -> "com.adobe.pdf"
     mime.startsWith("text/") -> "public.plain-text"
     else -> "public.data"

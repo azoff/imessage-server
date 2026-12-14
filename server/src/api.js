@@ -243,7 +243,7 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   });
 
   /** Sends through the engine, records the outgoing row, echoes it to every client. */
-  async function sendText({ chat, text, subject, effect, replyGuid, replyPart, attachments = [], tempGuid }) {
+  async function sendText({ chat, text, subject, effect, replyGuid, replyPart, attachments = [], tempGuid, voice = false }) {
     const target = model.sendTarget(chat);
     let reply = null;
     if (replyGuid) {
@@ -254,6 +254,7 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
       ...target, text: text ?? "", subject: subject || null, effect: effect || null,
       replyGuid: reply?.guid ?? null, replyPart: reply?.part ?? null,
       attachments: attachments.map((a) => ({ path: a.path, name: a.name, mime: a.mime })),
+      voice: !!voice,
     });
     const now = Date.now();
     db.prepare(`INSERT INTO message (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
@@ -293,7 +294,9 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     const dest = path.join(dir, name);
     fs.renameSync(req.file.path, dest);
     const att = { guid, name, mime: req.file.mimetype || "application/octet-stream", size: req.file.size, path: dest };
-    ok(res, await sendText({ chat, text: "", subject: b.subject, effect: b.effectId, replyGuid: b.selectedMessageGuid,
+    // isAudioMessage: a recording, shown as a voice message bubble (multipart fields arrive as strings)
+    const voice = b.isAudioMessage === true || b.isAudioMessage === "true";
+    ok(res, await sendText({ chat, text: "", subject: b.subject, effect: b.effectId, replyGuid: b.selectedMessageGuid, voice,
       replyPart: b.partIndex, attachments: [att], tempGuid: b.tempGuid }));
   }));
 

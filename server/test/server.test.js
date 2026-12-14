@@ -316,6 +316,24 @@ test("an upload to a chat that doesn't exist leaves no file behind", async () =>
   assert.deepEqual(fs.readdirSync(path.join(tmp, "att", "incoming-uploads")), []);
 });
 
+test("an audio message upload is sent as a voice message", async () => {
+  const send = async (audio) => {
+    const form = new FormData();
+    form.append("chatGuid", `iMessage;-;${BOB}`);
+    form.append("tempGuid", `voice-${audio}`);
+    if (audio !== undefined) form.append("isAudioMessage", String(audio));
+    form.append("attachment", new Blob([Buffer.alloc(512)], { type: "audio/mp4" }), "Recording.m4a");
+    const r = await fetch(`${base}/api/v1/message/attachment?guid=${PW}`, { method: "POST", body: form });
+    assert.equal(r.status, 200);
+    return engineCalls.findLast((c) => c.path === "/send").body;
+  };
+  const voice = await send(true);
+  assert.equal(voice.voice, true);
+  assert.equal(voice.attachments[0].mime, "audio/mp4");
+  assert.equal((await send(false)).voice, false);
+  assert.equal((await send(undefined)).voice, false);
+});
+
 test("error reports only fail a message from our own devices, before delivery", async () => {
   const chat = `iMessage;-;${BOB}`;
   const send = async (text) => (await (await post("/api/v1/message/text", { chatGuid: chat, message: text, tempGuid: text })).json()).data.guid;
