@@ -281,9 +281,10 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
 
   r.post("/message/attachment", upload.single("attachment"), wrap(async (req, res) => {
     const b = req.body ?? {};
+    // A refused upload would otherwise stay in incoming-uploads for good; remove it before answering.
+    if (req.file && !model.q.chatByGuid.get(b.chatGuid ?? "")) fs.rmSync(req.file.path, { force: true });
     const chat = chatOr404(res, b.chatGuid);
-    // A refused upload would otherwise stay in incoming-uploads for good.
-    if (!chat) return req.file && fs.rmSync(req.file.path, { force: true });
+    if (!chat) return;
     if (!req.file) return fail(res, 400, "No attachment provided!", "Validation Error");
     const guid = randomUUID().toUpperCase();
     const name = path.basename(b.name || req.file.originalname || "attachment");
