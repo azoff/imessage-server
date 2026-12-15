@@ -107,6 +107,7 @@ out first.
    | `IMESSAGE_ENGINE_TOKEN` | a second secret, shared by the two containers only |
    | `RELAY_HOST` | your registration relay's URL: https, or http to `relay-proxy` on the private network. Saved into the registration at sign-in (below) |
    | `RELAY_CODE` | the code Validation Relay shows on the iPhone |
+   | `NOTICE_TOKEN` | optional: lets other services on the host post status notices to `imessage-server:1235/notice` (header `X-Notice-Token`, body `{"text": …}`). They arrive as texts from "Server notices", a local chat that never reaches Apple and can't be replied to |
    | `HISTORY_DAYS` | optional: how far back the iCloud history import reaches by default (365; 0 = everything). The setup page can change it per run |
 
 2. `docker compose up -d`, and point your TLS proxy at `imessage-server:1234`.

@@ -86,7 +86,8 @@ before(async () => {
   proc = spawn(process.execPath, [path.join(here, "..", "src", "main.js")], {
     env: { ...process.env, BB_PASSWORD: PW, IMESSAGE_ENGINE_TOKEN: TOKEN, DATA_DIR: path.join(tmp, "data"),
       ATTACHMENTS_DIR: path.join(tmp, "att"), PORT: String(PORT), INTERNAL_PORT: String(INTERNAL),
-      ENGINE_URL: `http://127.0.0.1:${ENGINE}`, TYPING_TIMEOUT_MS: "400", CLEAR_ERRORS_DELAY_MS: "600000" },
+      ENGINE_URL: `http://127.0.0.1:${ENGINE}`, TYPING_TIMEOUT_MS: "400", CLEAR_ERRORS_DELAY_MS: "600000",
+      NOTICE_TOKEN: "notice-token" },
     stdio: ["ignore", "inherit", "inherit"],
   });
   for (let i = 0; i < 100; i++) {
@@ -567,6 +568,23 @@ test("setup endpoints proxy to the engine", async () => {
 test("a full sync's burst of authenticated requests isn't rate limited", async () => {
   const res = await Promise.all(Array.from({ length: 700 }, () => get("/api/v1/ping")));
   assert.ok(res.every((r) => r.status === 200), `got ${[...new Set(res.map((r) => r.status))]}`);
+});
+
+const notice = (body, token = "notice-token") => fetch(`http://127.0.0.1:${INTERNAL}/notice`, {
+  method: "POST", headers: { "Content-Type": "application/json", "X-Notice-Token": token }, body: JSON.stringify(body),
+});
+
+test("a notice arrives as an incoming message in a local chat that can't be sent to", async () => {
+  assert.equal((await notice({ text: "x" }, "wrong")).status, 401);
+  assert.equal((await notice({ text: " " })).status, 400);
+  assert.equal((await notice({ text: "Grocery sync: Keep is down" })).status, 200);
+  const hit = await waitFor((e) => e.name === "new-message" && e.data.text === "Grocery sync: Keep is down");
+  assert.equal(hit.data.isFromMe, false);
+  const guid = "iMessage;-;notices@server.invalid";
+  const chat = (await (await get(`/api/v1/chat/${encodeURIComponent(guid)}`)).json()).data;
+  assert.equal(chat.displayName, "Server notices");
+  const sent = await post("/api/v1/message/text", { chatGuid: guid, message: "hi", tempGuid: "t-notice" });
+  assert.equal(sent.status, 400);
 });
 
 test("repeated wrong passwords get rate limited", async () => {

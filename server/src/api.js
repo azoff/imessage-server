@@ -244,6 +244,7 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
 
   /** Sends through the engine, records the outgoing row, echoes it to every client. */
   async function sendText({ chat, text, subject, effect, replyGuid, replyPart, attachments = [], tempGuid, voice = false }) {
+    if (chat.identifier === model.noticeAddress) throw new EngineError(400, "This chat only receives notices from the server");
     const target = model.sendTarget(chat);
     let reply = null;
     if (replyGuid) {

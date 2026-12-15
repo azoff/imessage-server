@@ -24,10 +24,15 @@ export function toUri(address) {
 export const STYLE_DM = 45;
 export const STYLE_GROUP = 43;
 
+/** Who status notices come from: a reserved address (.invalid never resolves), so the chat stays local. */
+export const NOTICE_ADDRESS = "notices@server.invalid";
+export const NOTICE_NAME = "Server notices";
+
 export class Model {
   constructor(db) {
     this.db = db;
     this.myHandles = []; // normalized; set from the engine's status
+    this.noticeAddress = NOTICE_ADDRESS;
     this.q = {
       getSetting: db.prepare("SELECT value FROM server_setting WHERE key = ?").pluck(),
       putSetting: db.prepare("INSERT INTO server_setting (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
@@ -189,7 +194,7 @@ export class Model {
       guid: chat.guid,
       chatIdentifier: chat.identifier,
       style: chat.style,
-      displayName: chat.style === STYLE_GROUP ? (chat.display_name ?? "") : "", // names are for groups
+      displayName: chat.style === STYLE_GROUP || chat.identifier === NOTICE_ADDRESS ? (chat.display_name ?? "") : "", // names are for groups (and the notices chat)
       isArchived: !!chat.is_archived,
       isFiltered: false,
       groupId: chat.group_id ?? "",

@@ -36,6 +36,7 @@ services:
       - BB_PASSWORD=${BB_PASSWORD:?}
       - IMESSAGE_ENGINE_TOKEN=${IMESSAGE_ENGINE_TOKEN:?}
       - ENGINE_URL=http://imessage-engine:3021
+      - NOTICE_TOKEN=${NOTICE_TOKEN:-}                # optional: status notices from other services (README)
     volumes:
       - ./data/server:/data
       - ./data/attachments:/attachments

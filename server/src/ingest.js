@@ -11,7 +11,8 @@
 //     pick them up on their next sync (date_updated).
 import fs from "node:fs";
 import path from "node:path";
-import { normalizeAddress, STYLE_GROUP } from "./model.js";
+import { randomUUID } from "node:crypto";
+import { normalizeAddress, NOTICE_NAME, STYLE_GROUP } from "./model.js";
 
 const TAPBACKS = new Set(["love", "like", "dislike", "laugh", "emphasize", "question"]);
 
@@ -108,6 +109,15 @@ export class Ingest {
     }
     if (!m.is_from_me) this.setTyping(chat.guid, ev.sender, false, true);
     this.emitMessage("new-message", ev.guid);
+  }
+
+  /** A status notice from another service on this host: an incoming message in a local-only chat. */
+  notice(text) {
+    const sender = this.model.noticeAddress;
+    this.message({ type: "message", guid: `notice-${randomUUID()}`, sender, participants: [sender], text,
+      timestamp: Date.now(), fromMe: false });
+    this.db.prepare("UPDATE chat SET display_name = ? WHERE guid = ? AND COALESCE(display_name, '') = ''")
+      .run(NOTICE_NAME, `iMessage;-;${sender}`);
   }
 
   reactFields(ev) {

@@ -21,6 +21,9 @@ import { Fcm, bus } from "./fcm.js";
 const env = (k, d) => (process.env[k] && process.env[k].trim()) || d;
 const PASSWORD = env("BB_PASSWORD", "");
 const ENGINE_TOKEN = env("IMESSAGE_ENGINE_TOKEN", "");
+// Other services on this host post status notices with this token; they arrive as messages from
+// NOTICE_ADDRESS, a local-only chat that never touches Apple. Unset: no notices.
+const NOTICE_TOKEN = env("NOTICE_TOKEN", "");
 if (PASSWORD.length < 24) throw new Error("BB_PASSWORD must be set (24+ characters)");
 if (ENGINE_TOKEN.length < 24) throw new Error("IMESSAGE_ENGINE_TOKEN must be set (24+ characters)");
 
@@ -154,6 +157,18 @@ internal.post("/engine/event", (req, res) => {
     console.error(`[ingest] ${req.body?.type ?? "?"}: ${e.stack ?? e}`);
     res.status(500).json({ error: e.message }); // the engine keeps it in its journal and retries
   }
+});
+
+const NOTICE_DIGEST = NOTICE_TOKEN ? digest(NOTICE_TOKEN) : null;
+internal.post("/notice", (req, res) => {
+  const given = req.get("x-notice-token");
+  if (!NOTICE_DIGEST || !given || !timingSafeEqual(digest(given), NOTICE_DIGEST)) {
+    return res.status(401).json({ error: "unauthorized" });
+  }
+  const text = String(req.body?.text ?? "").trim();
+  if (!text) return res.status(400).json({ error: "text is required" });
+  db.transaction(() => ingest.notice(text))();
+  res.json({ ok: true });
 });
 
 function applyState(st) {
