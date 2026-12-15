@@ -269,6 +269,12 @@ test("tapbacks, edits and unsends", async () => {
   assert.equal(out.data.associatedMessageType, "-like");
   assert.equal(engineCalls.findLast((c) => c.path === "/react").body.enable, false);
 
+  await event({ type: "react", guid: "R-2", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "SENT-1",
+    targetPart: 0, reaction: "🔥", enable: true });
+  const em = await waitFor((e) => e.name === "new-message" && e.data.guid === "R-2");
+  assert.equal(em.data.associatedMessageType, "2006");  // the app has no verb for "emoji": it showed "Bob null …"
+  assert.equal(em.data.associatedMessageEmoji, "🔥");
+
   await event({ type: "edit", guid: "E-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "IN-1",
     part: 0, text: "hi there (edited)" });
   const e = await waitFor((x) => x.name === "updated-message" && x.data.guid === "IN-1" && x.data.dateEdited);

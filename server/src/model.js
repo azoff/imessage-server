@@ -2,6 +2,10 @@
 // (database/io/{chat,message,handle,attachment}.dart, app 2.1.6).
 import { createHash } from "node:crypto";
 
+// Clients read emoji tapbacks as Apple's raw type ids, the emoji beside them in associatedMessageEmoji
+const EMOJI_TYPES = { emoji: "2006", "-emoji": "3006" };
+const wireType = (t) => EMOJI_TYPES[t] ?? t;
+
 /** tel:/mailto: URIs and loose numbers to E.164 / lowercased email. */
 export function normalizeAddress(raw) {
   let a = String(raw ?? "").trim();
@@ -251,7 +255,7 @@ export class Model {
       balloonBundleId: null,
       associatedMessageGuid: m.associated_guid,
       associatedMessagePart: null,
-      associatedMessageType: m.associated_type,
+      associatedMessageType: wireType(m.associated_type),
       associatedMessageEmoji: m.associated_emoji,
       expressiveSendStyleId: m.effect,
       threadOriginatorGuid: m.thread_guid,
