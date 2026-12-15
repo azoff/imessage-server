@@ -169,6 +169,20 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   r.get("/handle/availability/imessage", availability("imessage"));
   r.get("/handle/availability/facetime", availability("facetime"));
 
+  // Focus: the app shows "notifications silenced" for anything but "none", so only a known Focus says otherwise
+  r.get("/handle/:address/focus", wrap(async (req, res) => {
+    const address = normalizeAddress(req.params.address);
+    let status = "none";
+    if (address && address !== model.noticeAddress) {
+      try {
+        if ((await engine.post("/focus", { address: toUri(address) })).status === "silenced") status = "silenced";
+      } catch (e) {
+        if (!(e instanceof EngineError)) throw e;
+      }
+    }
+    ok(res, { status });
+  }));
+
   r.get("/handle/:address", (req, res) => {
     const h = model.q.handleByAddr.get(normalizeAddress(req.params.address));
     if (!h) return fail(res, 404, "Handle does not exist!", "Not Found");

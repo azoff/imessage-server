@@ -99,6 +99,7 @@ All under `/api/v1` unless noted.
 | POST | `/handle/query` | |
 | GET | `/handle/:address` | |
 | GET | `/handle/availability/imessage`, `/handle/availability/facetime` | `?address=`: is it reachable on iMessage / FaceTime |
+| GET | `/handle/:address/focus` | `silenced` while the contact's Focus holds notifications (only for contacts who share their Focus status), else `none` |
 
 ### Contacts
 

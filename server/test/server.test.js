@@ -44,6 +44,7 @@ function fakeEngine() {
         case "/facetime/answer": return reply({ link: "https://facetime.apple.com/join#v=1&p=abc" });
         case "/facetime/call": return reply({ uuid: "CALL-OUT-1", link: "https://facetime.apple.com/join#v=1&p=out" });
         case "/validate": return reply({ valid: json.targets });
+        case "/focus": return reply({ status: json.address === `tel:${BOB}` ? "silenced" : "unknown", shared: true });
         case "/findmy/devices": return reply({ devices: [{ id: "d1", name: "iPad" }] });
         case "/phone/gateway": return reply({ gateway: "28818773", request: "REG-REQ?v=3;t=ABC;r=1;" });
         case "/icloud/attachment": {
@@ -143,6 +144,13 @@ test("settings-screen endpoints answer", async () => {
   assert.equal(typeof (await (await get("/api/v1/server/statistics/media")).json()).data.images, "number");
   const r = await fetch(`${base}/api/v1/contact?guid=${PW}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "[]" });
   assert.equal(r.status, 200);
+});
+
+test("focus: silenced only when the contact's Focus holds notifications", async () => {
+  const focus = async (who) => (await (await get(`/api/v1/handle/${encodeURIComponent(who)}/focus`)).json()).data.status;
+  assert.equal(await focus(BOB), "silenced");
+  assert.equal(await focus("+15550001111"), "none");
+  assert.equal(await focus("notices@server.invalid"), "none");
 });
 
 test("server/info reports ready, signed in, v2", async () => {

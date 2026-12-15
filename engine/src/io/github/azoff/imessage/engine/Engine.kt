@@ -132,6 +132,11 @@ class Engine(private val cfg: Config) {
     @Volatile var handles: List<String> = emptyList(); private set
     @Volatile private var session: SharedPushStateHandle? = null
 
+    // Focus status (StatusKit): contacts who share it send this account keys, and once subscribed their
+    // changes arrive as push events. Address -> whether their notifications get through right now.
+    private val focus = ConcurrentHashMap<String, Boolean>()
+    private val focusWanted = ConcurrentHashMap<String, Long>() // uri -> last asked; the subscription covers these
+
     // Setup-time objects, alive only between activation and startSession.
     private var path = cfg.dataDir.path
     private var config: JoinedOsConfig? = null
@@ -425,6 +430,10 @@ class Engine(private val cfg: Config) {
                     event.error?.let { log("send ${event.uuid}: follow-up delivery reported: $it") }
                     null
                 }
+                is PushEvent.StatusKit -> {
+                    focus[plain(event.v1.user).lowercase()] = event.v1.allowed
+                    null
+                }
                 is PushEvent.RegistrationState -> {
                     (event.v1 as? RegisterState.Failed)?.let { log("IDS registration failed: ${it.error}") }
                     null
@@ -637,6 +646,34 @@ class Engine(private val cfg: Config) {
         val from = handles.firstOrNull() ?: throw HttpError(503, "no own handle")
         val valid = if (b.optBoolean("facetime")) validateTargetsFacetime(live(), targets, from) else validateTargets(live(), targets, from)
         return JSONObject().put("valid", JSONArray(valid))
+    }
+
+    // A contact's Focus: "silenced" while it holds their notifications, "none" when they get through
+    // or the contact doesn't share it with us (all a client can tell apart), "unknown" before the first update.
+    suspend fun focusStatus(b: JSONObject): JSONObject {
+        val target = uri(b.getString("address"))
+        val key = plain(target).lowercase()
+        val s = live()
+        val shared = runCatching { statuskitHandleStatus(s, listOf(target)) }
+            .onFailure { log("focus: share lookup failed: ${it.message}") }.getOrNull()
+        val sharing = shared?.values?.any { it } ?: false
+        if (sharing) {
+            val now = System.currentTimeMillis()
+            val fresh = focusWanted.put(target, now) == null
+            focusWanted.entries.removeIf { now - it.value > 24 * 3600_000L }
+            if (fresh) {
+                statuskitSubscribe(s, focusWanted.keys.toList())
+                // a new subscription brings the latest status within moments
+                repeat(15) { if (!focus.containsKey(key)) delay(200) }
+            }
+        }
+        val allowed = focus[key]
+        val status = when {
+            allowed == false -> "silenced"
+            allowed == true || !sharing -> "none"
+            else -> "unknown"
+        }
+        return JSONObject().put("status", status).put("shared", sharing)
     }
 
     // ── FaceTime ─────────────────────────────────────────────────────────────
@@ -914,6 +951,7 @@ fun serve(engine: Engine, cfg: Config): HttpServer {
     route("/typing", "POST") { engine.typing(it) }
     route("/read", "POST") { engine.read(it) }
     route("/validate", "POST") { engine.validate(it) }
+    route("/focus", "POST") { engine.focusStatus(it) }
     route("/facetime/call", "POST") { engine.faceTimeCall(it) }
     route("/facetime/answer", "POST") { engine.faceTimeAnswer(it) }
     route("/facetime/leave", "POST") { engine.faceTimeLeave(it) }
