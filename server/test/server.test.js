@@ -41,6 +41,7 @@ function fakeEngine() {
         case "/status": return reply({ state: "ready", handles: [`tel:${ME}`, `mailto:${ME_EMAIL}`] });
         case "/send": return reply({ guid: `SENT-${++sendCount}`, timestamp: Date.now() });
         case "/react": return reply({ guid: `REACT-${++sendCount}` });
+        case "/rename": return reply({ guid: `RENAME-${engineCalls.length}` });
         case "/facetime/answer": return reply({ link: "https://facetime.apple.com/join#v=1&p=abc" });
         case "/facetime/call": return reply({ uuid: "CALL-OUT-1", link: "https://facetime.apple.com/join#v=1&p=out" });
         case "/validate": return reply({ valid: json.targets });
@@ -183,6 +184,47 @@ test("an inbound message is stored, synced and pushed", async () => {
   const q = (await (await post("/api/v1/message/query", { after: 1_600_000_000_000, limit: 100, sort: "ASC" })).json());
   assert.equal(q.data[0].guid, "IN-1");
   assert.equal(q.metadata.total, 1);
+});
+
+test("incremental sync's where filters: row ids and guids, not the whole history", async () => {
+  const all = (await (await post("/api/v1/message/query", { limit: 1000, sort: "ASC" })).json()).data;
+  assert.ok(all.length >= 1);
+  const last = all.at(-1);
+  // what the app sends on every sync once it has a row marker (BlueBubbles' buildRowIdWhereArgs)
+  const none = await (await post("/api/v1/message/query", { limit: 500, offset: 0, sort: "ASC",
+    where: [{ statement: "message.ROWID > :startRowId", args: { startRowId: last.originalROWID } }] })).json();
+  assert.equal(none.metadata.total, 0);
+  await event({ type: "message", guid: "IN-NEW", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "new" });
+  await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-NEW");
+  const one = await (await post("/api/v1/message/query", { limit: 500, sort: "ASC", where: [
+    { statement: "message.ROWID > :startRowId", args: { startRowId: last.originalROWID } },
+    { statement: "message.ROWID <= :endRowId", args: { endRowId: last.originalROWID + 1000 } }] })).json();
+  assert.deepEqual(one.data.map((m) => m.guid), ["IN-NEW"]);
+  const byGuid = await (await post("/api/v1/message/query", { limit: 500,
+    where: [{ statement: "message.guid IN (:guids)", args: { guids: ["IN-NEW", all[0].guid] } }] })).json();
+  assert.equal(byGuid.metadata.total, 2);
+  const odd = await (await post("/api/v1/message/query", { limit: 1, where: [{ statement: "1=1; DROP TABLE message", args: {} }] })).json();
+  assert.equal(odd.status, 200);  // unknown shapes are ignored, never run
+});
+
+test("renaming a group sends it through the engine and shows the event", async () => {
+  await event({ type: "message", guid: "RN-1", sender: `tel:${BOB}`, groupId: "RENAME-ME", groupName: "Old",
+    participants: [`tel:${BOB}`, `mailto:${CAROL}`, `tel:${ME}`], text: "hi" });
+  await waitFor((e) => e.name === "new-message" && e.data.guid === "RN-1");
+  const guid = encodeURIComponent("iMessage;+;RENAME-ME");
+  const res = await (await fetch(`${base}/api/v1/chat/${guid}?password=${PW}`, { method: "PUT",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ displayName: "Ski trip" }) })).json();
+  assert.equal(res.status, 200);
+  assert.equal(res.data.displayName, "Ski trip");
+  const call = engineCalls.findLast((c) => c.path === "/rename");
+  assert.equal(call.body.name, "Ski trip");
+  assert.equal(call.body.groupId, "RENAME-ME");
+  const ev = await waitFor((e) => e.name === "group-name-change");
+  assert.equal(ev.data.groupTitle, "Ski trip");
+  assert.equal(ev.data.itemType, 2);
+  const solo = await fetch(`${base}/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}?password=${PW}`, { method: "PUT",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ displayName: "x" }) });
+  assert.equal(solo.status, 400);
 });
 
 test("a group message makes a group chat keyed by its group id", async () => {

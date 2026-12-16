@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { EngineError } from "./engine.js";
-import { normalizeAddress, toUri } from "./model.js";
+import { normalizeAddress, toUri, STYLE_GROUP } from "./model.js";
 
 export const ok = (res, data, extra = {}) => res.json({ status: 200, message: "Success", data, ...extra });
 export const fail = (res, status, message, type = "Server Error") =>
@@ -105,6 +105,25 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     ok(res, model.chatJson(chat, { withLastMessage: w.includes("lastmessage"), withParticipants: true }));
   });
 
+  // Rename a group (BlueBubbles' "update chat"): sent to everyone like a Messages rename, shown as a group event
+  r.put("/chat/:guid", wrap(async (req, res) => {
+    const chat = chatOr404(res, req.params.guid);
+    if (!chat) return;
+    const name = String(req.body?.displayName ?? "").trim();
+    if (chat.style !== STYLE_GROUP) return fail(res, 400, "Only group chats have names", "Validation Error");
+    if (!name) return fail(res, 400, "displayName is required", "Validation Error");
+    if (name === (chat.display_name ?? "")) return ok(res, model.chatJson(chat, { withParticipants: true }));
+    const sent = await engine.post("/rename", { ...model.sendTarget(chat), name });
+    const now = Date.now();
+    db.prepare("UPDATE chat SET display_name = ? WHERE rowid = ?").run(name, chat.rowid);
+    db.prepare(`INSERT INTO message (guid, chat_rowid, is_from_me, date_created, date_updated, item_type, group_title)
+      VALUES (?, ?, 1, ?, ?, 2, ?) ON CONFLICT(guid) DO NOTHING`).run(sent.guid, chat.rowid, now, now, name);
+    const json = model.messageJson(model.q.msgByGuid.get(sent.guid));
+    io.emit("new-message", json);
+    io.emit("group-name-change", json);
+    ok(res, model.chatJson(model.q.chatById.get(chat.rowid), { withParticipants: true }));
+  }));
+
   r.get("/chat/:guid/message", (req, res) => {
     const chat = chatOr404(res, req.params.guid);
     if (!chat) return;
@@ -190,6 +209,27 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
   });
 
   // ── Messages ─────────────────────────────────────────────────────────────
+  // The `where` forms the app sends (BlueBubbles Server takes SQL; we take these shapes only):
+  // incremental sync asks for `message.ROWID > :startRowId` (and `<= :endRowId`); receipt passes for `message.guid IN (:guids)`.
+  // Ignoring them made every sync return the whole history.
+  const WHERE = /^\s*message\.(ROWID|guid)\s*(>=|<=|=|>|<|IN)\s*\(?\s*:(\w+)\s*\)?\s*$/i;
+  function whereStatement(w) {
+    const m = WHERE.exec(String(w?.statement ?? ""));
+    const value = m ? w.args?.[m[3]] : undefined;
+    if (!m || value === undefined) {
+      console.warn(`[query] unsupported where statement ignored: ${String(w?.statement ?? "").slice(0, 80)}`);
+      return null;
+    }
+    const column = m[1].toUpperCase() === "ROWID" ? "m.rowid" : "m.guid";
+    const op = m[2].toUpperCase();
+    if (op === "IN") {
+      const list = (Array.isArray(value) ? value : [value]).slice(0, 1000);
+      if (!list.length) return { clause: "0", args: [] };
+      return { clause: `${column} IN (${list.map(() => "?").join(",")})`, args: list.map(String) };
+    }
+    return { clause: `${column} ${op} ?`, args: [column === "m.rowid" ? int(value, 0) : String(value)] };
+  }
+
   function queryMessages(p) {
     const where = [];
     const args = [];
@@ -207,6 +247,10 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     if (p.before !== undefined && p.before !== null && p.before !== "") {
       where.push("m.date_created < ?");
       args.push(int(p.before, 0));
+    }
+    for (const w of Array.isArray(p.where) ? p.where : []) {
+      const sql = whereStatement(w);
+      if (sql) { where.push(sql.clause); args.push(...sql.args); }
     }
     const sort = String(p.sort ?? "DESC").toUpperCase() === "ASC" ? "ASC" : "DESC";
     const limit = clamp(int(p.limit, 100), 1, 1000);

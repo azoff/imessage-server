@@ -63,6 +63,7 @@ All under `/api/v1` unless noted.
 | GET | `/chat/count` | |
 | POST | `/chat/query` | `{ limit, offset, with: ["lastMessage", "participants"] }` |
 | GET | `/chat/:guid` | |
+| PUT | `/chat/:guid` | `{ displayName }`: rename a group, sent to everyone; emits `group-name-change` |
 | GET | `/chat/:guid/message` | `?limit&offset&after&before&sort` |
 | POST | `/chat/new` | `{ addresses: [...], message }`: start a chat (and send the first message) |
 | POST | `/chat/:guid/read`, `/chat/:guid/unread` | |
@@ -73,7 +74,7 @@ All under `/api/v1` unless noted.
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/message/count`, `/message/count/updated`, `/message/count/me` | `?after&before` |
-| POST | `/message/query` | `{ chatGuid?, after?, before?, limit?, offset?, sort? }`. `after` and `before` compare the send time (`dateCreated`, ms), as BlueBubbles Server does, so imported history never shows up in a catch-up. Each message includes `chats` |
+| POST | `/message/query` | `{ chatGuid?, after?, before?, where?, limit?, offset?, sort? }`. `where` takes the app's shapes only: `message.ROWID` compared to a value (its incremental sync) and `message.guid IN (...)`; others are ignored. `after` and `before` compare the send time (`dateCreated`, ms), as BlueBubbles Server does, so imported history never shows up in a catch-up. Each message includes `chats` |
 | GET | `/message/:guid` | |
 | POST | `/message/text` | `{ chatGuid, message, tempGuid?, subject?, effectId?, selectedMessageGuid?, partIndex? }`. The echo carries `tempGuid` |
 | POST | `/message/attachment` | multipart: `attachment` file, `chatGuid`, `tempGuid`, `name`, and optionally `subject`, `effectId`, `selectedMessageGuid`, `partIndex` |

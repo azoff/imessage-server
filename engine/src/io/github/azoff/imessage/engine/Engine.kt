@@ -14,6 +14,7 @@
 //     POST /facetime/call /facetime/answer /facetime/leave /facetime/decline
 //     GET  /findmy/devices /findmy/friends, POST .../refresh
 //     GET  /icloud/status /icloud/devices    Messages in iCloud (History.kt)
+//     POST /rename
 //     POST /icloud/join /icloud/import /icloud/attachment
 //   engine -> server  POST {SERVER_EVENTS_URL} per inbound event; the journal
 //                     entry is acked only after a 2xx, so nothing is lost.
@@ -629,6 +630,13 @@ class Engine(private val cfg: Config) {
         return JSONObject().put("guid", inst.id)
     }
 
+    suspend fun rename(b: JSONObject): JSONObject {
+        val name = b.optString("name").trim()
+        require(name.isNotEmpty()) { "name is required" }
+        val inst = send(b, PushChatMessage.RenameMessage(ChatRenameMessage(name)))
+        return JSONObject().put("guid", inst.id)
+    }
+
     suspend fun typing(b: JSONObject): JSONObject {
         send(b, PushChatMessage.Typing(b.optBoolean("typing", true), null))
         return JSONObject().put("ok", true)
@@ -949,6 +957,7 @@ fun serve(engine: Engine, cfg: Config): HttpServer {
     route("/edit", "POST") { engine.edit(it) }
     route("/unsend", "POST") { engine.unsend(it) }
     route("/typing", "POST") { engine.typing(it) }
+    route("/rename", "POST") { engine.rename(it) }
     route("/read", "POST") { engine.read(it) }
     route("/validate", "POST") { engine.validate(it) }
     route("/focus", "POST") { engine.focusStatus(it) }
