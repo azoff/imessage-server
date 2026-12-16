@@ -460,7 +460,7 @@ test("HEIC photos: as-is for clients that read HEIC, JPEG for the desktop apps",
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "IMG_7.HEIC"), "not really heic");
   const desktop = connect(base, { query: { guid: PW }, transports: ["websocket"], reconnection: false,
-    extraHeaders: { "X-Client-Platform": "linux" } });
+    extraHeaders: { "X-Compatibility-Heic": "1" } });
   await new Promise((r) => desktop.on("connect", r));
   const deskEvent = new Promise((r) => desktop.on("new-message", (d) => d.guid === "IN-HEIC" && r(d)));
   await event({ type: "message", guid: "IN-HEIC", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "",
@@ -469,7 +469,7 @@ test("HEIC photos: as-is for clients that read HEIC, JPEG for the desktop apps",
   assert.equal(m.data.attachments[0].mimeType, "image/heic"); // the test socket is a phone: HEIC as-is
   assert.equal((await deskEvent).attachments[0].mimeType, "image/jpeg");
   desktop.close();
-  const dart = { "User-Agent": "Dart/3.13 (dart:io)" }, linux = { ...dart, "X-Client-Platform": "linux" };
+  const dart = { "User-Agent": "Dart/3.13 (dart:io)" }, linux = { ...dart, "X-Compatibility-Heic": "1" };
   const listed = async (headers) => (await (await fetch(`${base}/api/v1/message/IN-HEIC?with=attachment&guid=${PW}`, { headers })).json()).data.attachments[0];
   assert.equal((await listed(dart)).mimeType, "image/heic");
   const desk = await listed(linux);

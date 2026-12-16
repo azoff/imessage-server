@@ -13,12 +13,12 @@ export const jpegName = (name) => String(name ?? "image").replace(/\.hei[cf]$/i,
 
 /**
  * Whether a client needs JPEG instead of HEIC. Android, iOS and macOS read HEIC; the
- * BlueBubbles apps all send the same Dart user agent, so the desktop ones say so with a
- * custom header (X-Client-Platform: linux or windows). Browsers other than Safari can't.
+ * BlueBubbles apps all send the same Dart user agent, so a desktop one asks with a custom
+ * header, X-Compatibility-Heic: 1; 0 forces HEIC. Without it, browsers other than Safari get JPEG.
  */
 export function needsJpeg(headers = {}) {
-  const platform = String(headers["x-client-platform"] ?? "").toLowerCase();
-  if (platform) return /linux|windows|web/.test(platform);
+  const asked = headers["x-compatibility-heic"];
+  if (asked !== undefined) return /^(1|true|yes|on)$/i.test(String(asked).trim());
   const ua = String(headers["user-agent"] ?? "");
   return /Mozilla/.test(ua) && !(/Safari/.test(ua) && !/Chrome|Chromium|CriOS|Edg|Firefox|FxiOS|Android/.test(ua));
 }

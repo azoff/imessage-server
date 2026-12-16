@@ -90,7 +90,7 @@ All under `/api/v1` unless noted.
 | --- | --- | --- |
 | GET | `/attachment/count` | |
 | GET | `/attachment/:guid` | metadata |
-| GET | `/attachment/:guid/download` | the file. HEIC photos go as-is to clients that read HEIC; clients that can't (header `X-Client-Platform: linux` or `windows`, or a browser other than Safari) get them as JPEG (PNG if see-through), converted on first request and kept, and see them listed as `image/jpeg` everywhere. `?original=true` always gets the HEIC |
+| GET | `/attachment/:guid/download` | the file. HEIC photos go as-is to clients that read HEIC; clients that can't (header `X-Compatibility-Heic: 1`, or a browser other than Safari; `0` forces HEIC) get them as JPEG (PNG if see-through), converted on first request and kept, and see them listed as `image/jpeg` everywhere. `?original=true` always gets the HEIC |
 
 ### Handles
 
