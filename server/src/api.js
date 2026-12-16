@@ -10,6 +10,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { EngineError } from "./engine.js";
 import { normalizeAddress, toUri, STYLE_GROUP } from "./model.js";
+import { displayFile, displayed, isHeic } from "./heic.js";
 
 export const ok = (res, data, extra = {}) => res.json({ status: 200, message: "Success", data, ...extra });
 export const fail = (res, status, message, type = "Server Error") =>
@@ -432,9 +433,12 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     if (!resolved.startsWith(path.resolve(attachmentsDir) + path.sep) || !fs.existsSync(resolved)) {
       return fail(res, 404, "Attachment file is missing!", "Not Found");
     }
-    res.type(a.mime_type || "application/octet-stream");
-    res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(a.transfer_name)}"`);
-    res.sendFile(resolved);
+    const original = String(req.query.original ?? "") === "true";
+    const shown = isHeic(a.mime_type) && !original ? await displayFile(resolved) : null;
+    const name = shown ? displayed(a).transferName : a.transfer_name;
+    res.type(shown?.mime ?? (a.mime_type || "application/octet-stream"));
+    res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(name)}"`);
+    res.sendFile(shown?.file ?? resolved);
   }));
 
   // ── FaceTime ─────────────────────────────────────────────────────────────

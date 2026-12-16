@@ -455,6 +455,24 @@ test("attachments download only from the attachments dir", async () => {
   assert.equal((await get("/api/v1/attachment/ATT-EVIL/download")).status, 404);
 });
 
+test("HEIC photos are offered as JPEG; ?original=true gets the HEIC", async () => {
+  const dir = path.join(tmp, "att", "ATT-HEIC");
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, "IMG_7.HEIC"), "not really heic");
+  await event({ type: "message", guid: "IN-HEIC", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "",
+    attachments: [{ guid: "ATT-HEIC", name: "IMG_7.HEIC", mime: "image/heic", uti: "public.heic", size: 15, path: path.join(dir, "IMG_7.HEIC") }] });
+  const m = await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-HEIC");
+  assert.equal(m.data.attachments[0].mimeType, "image/jpeg");
+  assert.equal(m.data.attachments[0].transferName, "IMG_7.jpeg");
+  assert.equal(m.data.attachments[0].uti, "public.jpeg");
+  const orig = await get("/api/v1/attachment/ATT-HEIC/download?original=true");
+  assert.equal(orig.headers.get("content-type"), "image/heic");
+  assert.equal(await orig.text(), "not really heic");
+  const dl = await get("/api/v1/attachment/ATT-HEIC/download"); // can't be converted: the original rather than an error
+  assert.equal(dl.status, 200);
+  assert.equal(await dl.text(), "not really heic");
+});
+
 test("history import: stored quietly, idempotent, attachments fetched on first download", async () => {
   const before = received.length;
   const ts = Date.UTC(2024, 0, 2);

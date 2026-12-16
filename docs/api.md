@@ -90,7 +90,7 @@ All under `/api/v1` unless noted.
 | --- | --- | --- |
 | GET | `/attachment/count` | |
 | GET | `/attachment/:guid` | metadata |
-| GET | `/attachment/:guid/download` | the file |
+| GET | `/attachment/:guid/download` | the file. HEIC photos come as JPEG (PNG if see-through) and are listed as `image/jpeg`, as BlueBubbles Server does, since the Linux and Windows apps can't show HEIC; `?original=true` gets the HEIC |
 
 ### Handles
 
