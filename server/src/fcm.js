@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createSign } from "node:crypto";
+import { forClient } from "./heic.js";
 
 /** Events worth waking the phone for. Typing and our own echoes are not. */
 const PUSHED = new Set(["new-message", "updated-message", "chat-read-status-changed", "ft-call-status-changed",
@@ -130,10 +131,14 @@ export class Fcm {
 }
 
 /** socket.io + FCM behind one emit(), so every event reaches open sockets and sleeping phones alike. */
+// Sockets of clients that can't read HEIC (main.js puts them here)
+export const JPEG_ROOM = "jpeg";
+
 export function bus(io, fcm) {
   return {
     emit(event, data) {
-      io.emit(event, data);
+      io.except(JPEG_ROOM).emit(event, data);
+      io.to(JPEG_ROOM).emit(event, forClient(data, true));
       fcm.push(event, data).catch((e) => console.error(`[fcm] ${e.message}`));
     },
   };

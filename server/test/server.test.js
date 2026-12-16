@@ -455,22 +455,35 @@ test("attachments download only from the attachments dir", async () => {
   assert.equal((await get("/api/v1/attachment/ATT-EVIL/download")).status, 404);
 });
 
-test("HEIC photos are offered as JPEG; ?original=true gets the HEIC", async () => {
+test("HEIC photos: as-is for clients that read HEIC, JPEG for the desktop apps", async () => {
   const dir = path.join(tmp, "att", "ATT-HEIC");
   fs.mkdirSync(dir, { recursive: true });
   fs.writeFileSync(path.join(dir, "IMG_7.HEIC"), "not really heic");
+  const desktop = connect(base, { query: { guid: PW }, transports: ["websocket"], reconnection: false,
+    extraHeaders: { "X-Client-Platform": "linux" } });
+  await new Promise((r) => desktop.on("connect", r));
+  const deskEvent = new Promise((r) => desktop.on("new-message", (d) => d.guid === "IN-HEIC" && r(d)));
   await event({ type: "message", guid: "IN-HEIC", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "",
     attachments: [{ guid: "ATT-HEIC", name: "IMG_7.HEIC", mime: "image/heic", uti: "public.heic", size: 15, path: path.join(dir, "IMG_7.HEIC") }] });
   const m = await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-HEIC");
-  assert.equal(m.data.attachments[0].mimeType, "image/jpeg");
-  assert.equal(m.data.attachments[0].transferName, "IMG_7.jpeg");
-  assert.equal(m.data.attachments[0].uti, "public.jpeg");
-  const orig = await get("/api/v1/attachment/ATT-HEIC/download?original=true");
-  assert.equal(orig.headers.get("content-type"), "image/heic");
-  assert.equal(await orig.text(), "not really heic");
-  const dl = await get("/api/v1/attachment/ATT-HEIC/download"); // can't be converted: the original rather than an error
-  assert.equal(dl.status, 200);
-  assert.equal(await dl.text(), "not really heic");
+  assert.equal(m.data.attachments[0].mimeType, "image/heic"); // the test socket is a phone: HEIC as-is
+  assert.equal((await deskEvent).attachments[0].mimeType, "image/jpeg");
+  desktop.close();
+  const dart = { "User-Agent": "Dart/3.13 (dart:io)" }, linux = { ...dart, "X-Client-Platform": "linux" };
+  const listed = async (headers) => (await (await fetch(`${base}/api/v1/message/IN-HEIC?with=attachment&guid=${PW}`, { headers })).json()).data.attachments[0];
+  assert.equal((await listed(dart)).mimeType, "image/heic");
+  const desk = await listed(linux);
+  assert.equal(desk.mimeType, "image/jpeg");
+  assert.equal(desk.transferName, "IMG_7.jpeg");
+  assert.equal(desk.uti, "public.jpeg");
+  const dl = (headers, q = "") => fetch(`${base}/api/v1/attachment/ATT-HEIC/download?guid=${PW}${q}`, { headers });
+  const phone = await dl(dart);
+  assert.equal(phone.headers.get("content-type"), "image/heic");
+  assert.equal(await phone.text(), "not really heic");
+  assert.equal((await dl(linux, "&original=true")).headers.get("content-type"), "image/heic");
+  const fallback = await dl(linux); // can't be converted: the original rather than an error
+  assert.equal(fallback.status, 200);
+  assert.equal(await fallback.text(), "not really heic");
 });
 
 test("history import: stored quietly, idempotent, attachments fetched on first download", async () => {

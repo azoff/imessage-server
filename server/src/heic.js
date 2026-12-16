@@ -1,5 +1,5 @@
-// HEIC photos as JPEG (PNG when see-through), as BlueBubbles Server sends them:
-// the Linux and Windows apps can't decode HEIC. Converted once, kept beside the original.
+// HEIC photos as JPEG (PNG when see-through) for clients that can't decode HEIC (the Linux
+// and Windows apps, most browsers). Converted when first asked for, kept beside the original.
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -9,11 +9,37 @@ const run = promisify(execFile);
 const inflight = new Map(); // original path -> Promise<{ file, mime }>
 
 export const isHeic = (mime) => /^image\/hei[cf]/i.test(mime ?? "");
+export const jpegName = (name) => String(name ?? "image").replace(/\.hei[cf]$/i, "") + ".jpeg";
 
-/** What apps are told a HEIC attachment is: a JPEG of the same name. */
-export function displayed(a) {
-  if (!isHeic(a.mime_type)) return { mimeType: a.mime_type, transferName: a.transfer_name, uti: a.uti };
-  return { mimeType: "image/jpeg", transferName: String(a.transfer_name ?? "image").replace(/\.hei[cf]$/i, "") + ".jpeg", uti: "public.jpeg" };
+/**
+ * Whether a client needs JPEG instead of HEIC. Android, iOS and macOS read HEIC; the
+ * BlueBubbles apps all send the same Dart user agent, so the desktop ones say so with a
+ * custom header (X-Client-Platform: linux or windows). Browsers other than Safari can't.
+ */
+export function needsJpeg(headers = {}) {
+  const platform = String(headers["x-client-platform"] ?? "").toLowerCase();
+  if (platform) return /linux|windows|web/.test(platform);
+  const ua = String(headers["user-agent"] ?? "");
+  return /Mozilla/.test(ua) && !(/Safari/.test(ua) && !/Chrome|Chromium|CriOS|Edg|Firefox|FxiOS|Android/.test(ua));
+}
+
+/** API data as a JPEG-only client should see it: HEIC attachments listed as JPEG. Unchanged objects are shared. */
+export function forClient(data, jpeg) {
+  if (!jpeg || data === null || typeof data !== "object") return data;
+  if (Array.isArray(data)) {
+    let changed = false;
+    const out = data.map((v) => { const w = forClient(v, true); changed ||= w !== v; return w; });
+    return changed ? out : data;
+  }
+  if (isHeic(data.mimeType) && "transferName" in data) {
+    return { ...data, mimeType: "image/jpeg", transferName: jpegName(data.transferName), uti: "public.jpeg" };
+  }
+  let out = data;
+  for (const [k, v] of Object.entries(data)) {
+    const w = forClient(v, true);
+    if (w !== v) { if (out === data) out = { ...data }; out[k] = w; }
+  }
+  return out;
 }
 
 async function convert(src) {

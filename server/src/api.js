@@ -10,9 +10,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { EngineError } from "./engine.js";
 import { normalizeAddress, toUri, STYLE_GROUP } from "./model.js";
-import { displayFile, displayed, isHeic } from "./heic.js";
+import { displayFile, forClient, isHeic, jpegName, needsJpeg } from "./heic.js";
 
-export const ok = (res, data, extra = {}) => res.json({ status: 200, message: "Success", data, ...extra });
+// Clients that can't read HEIC see those photos listed as JPEG (heic.js)
+export const ok = (res, data, extra = {}) =>
+  res.json({ status: 200, message: "Success", data: forClient(data, needsJpeg(res.req?.headers)), ...extra });
 export const fail = (res, status, message, type = "Server Error") =>
   res.status(status).json({ status, message, error: { type, message } });
 
@@ -434,8 +436,8 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
       return fail(res, 404, "Attachment file is missing!", "Not Found");
     }
     const original = String(req.query.original ?? "") === "true";
-    const shown = isHeic(a.mime_type) && !original ? await displayFile(resolved) : null;
-    const name = shown ? displayed(a).transferName : a.transfer_name;
+    const shown = isHeic(a.mime_type) && !original && needsJpeg(req.headers) ? await displayFile(resolved) : null;
+    const name = shown ? jpegName(a.transfer_name) : a.transfer_name;
     res.type(shown?.mime ?? (a.mime_type || "application/octet-stream"));
     res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(name)}"`);
     res.sendFile(shown?.file ?? resolved);

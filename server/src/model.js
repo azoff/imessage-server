@@ -1,7 +1,6 @@
 // Chats, handles and messages in the shapes the BlueBubbles client parses
 // (database/io/{chat,message,handle,attachment}.dart, app 2.1.6).
 import { createHash } from "node:crypto";
-import { displayed } from "./heic.js";
 
 // Clients read emoji tapbacks as Apple's raw type ids, the emoji beside them in associatedMessageEmoji
 const EMOJI_TYPES = { emoji: "2006", "-emoji": "3006" };
@@ -218,8 +217,9 @@ export class Model {
     return {
       originalROWID: a.rowid,
       guid: a.guid,
-      ...displayed(a), // HEIC is sent as JPEG (heic.js)
-      uti: displayed(a).uti ?? "public.data",
+      uti: a.uti ?? "public.data",
+      mimeType: a.mime_type,
+      transferName: a.transfer_name,
       totalBytes: a.total_bytes,
       isOutgoing: !!a.is_outgoing,
       hideAttachment: false,

@@ -16,7 +16,8 @@ import { Engine } from "./engine.js";
 import { Ingest } from "./ingest.js";
 import { Scheduler } from "./scheduler.js";
 import { buildApi, buildApiV2, fail } from "./api.js";
-import { Fcm, bus } from "./fcm.js";
+import { Fcm, bus, JPEG_ROOM } from "./fcm.js";
+import { needsJpeg } from "./heic.js";
 
 const env = (k, d) => (process.env[k] && process.env[k].trim()) || d;
 const PASSWORD = env("BB_PASSWORD", "");
@@ -117,6 +118,7 @@ function socketAllowed(req, done) {
 const io = new SocketServer(server, { cors: { origin: false }, maxHttpBufferSize: 1e6, pingInterval: 25_000, pingTimeout: 30_000,
   allowRequest: socketAllowed });
 io.on("connection", (socket) => {
+  if (needsJpeg(socket.handshake.headers)) socket.join(JPEG_ROOM);
   console.log(`[socket] client connected (${io.engine.clientsCount} open)`);
   socket.on("disconnect", (reason) => console.log(`[socket] client disconnected: ${reason} (${io.engine.clientsCount} open)`));
   // The BlueBubbles app's heartbeat: every 30 s it emits get-fcm-client and rebuilds the
