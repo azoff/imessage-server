@@ -213,14 +213,34 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
 
   // ── Messages ─────────────────────────────────────────────────────────────
   // The `where` forms the app sends (BlueBubbles Server takes SQL; we take these shapes only):
-  // incremental sync asks for `message.ROWID > :startRowId` (and `<= :endRowId`); receipt passes for `message.guid IN (:guids)`.
-  // Ignoring them made every sync return the whole history.
+  // incremental sync asks for `message.ROWID > :startRowId` (and `<= :endRowId`); receipt passes for `message.guid IN (:guids)`;
+  // search for `message.text LIKE :term`, without tapbacks, maybe narrowed to a chat, a sender or from me.
+  // Ignoring them made every sync return the whole history, and every search the latest messages.
   const WHERE = /^\s*message\.(ROWID|guid)\s*(>=|<=|=|>|<|IN)\s*\(?\s*:(\w+)\s*\)?\s*$/i;
+  const SEARCH = [
+    // LIKE folds only ASCII case in SQLite; this folds every script's
+    [/^\s*message\.text\s+LIKE\s+:(\w+)(\s+COLLATE\s+NOCASE)?\s*$/i, (v) => ({ clause: "fold(m.text) LIKE fold(?)", args: [String(v)] })],
+    [/^\s*message\.associated_message_guid\s+IS\s+NULL\s*$/i, () => ({ clause: "m.associated_guid IS NULL", args: [] })],
+    [/^\s*chat\.guid\s*=\s*:(\w+)\s*$/i, (v) => ({ clause: "m.chat_rowid = (SELECT rowid FROM chat WHERE guid = ?)", args: [String(v)] })],
+    [/^\s*message\.is_from_me\s*=\s*:(\w+)\s*$/i, (v) => ({ clause: "m.is_from_me = ?", args: [truthy(v) ? 1 : 0] })],
+    [/^\s*handle\.id\s*=\s*:(\w+)\s*$/i,
+      (v) => ({ clause: "m.handle_rowid = (SELECT rowid FROM handle WHERE address = ?)", args: [normalizeAddress(String(v))] })],
+  ];
+  db.function("fold", { deterministic: true }, (s) => (s == null ? null : String(s).toLocaleLowerCase()));
+  const truthy = (v) => v === true || /^(1|true)$/i.test(String(v));
   function whereStatement(w) {
-    const m = WHERE.exec(String(w?.statement ?? ""));
+    const statement = String(w?.statement ?? "");
+    for (const [re, build] of SEARCH) {
+      const s = re.exec(statement);
+      if (!s) continue;
+      const value = s[1] ? w.args?.[s[1]] : null;
+      if (s[1] && value === undefined) break;
+      return build(value);
+    }
+    const m = WHERE.exec(statement);
     const value = m ? w.args?.[m[3]] : undefined;
     if (!m || value === undefined) {
-      console.warn(`[query] unsupported where statement ignored: ${String(w?.statement ?? "").slice(0, 80)}`);
+      console.warn(`[query] unsupported where statement ignored: ${statement.slice(0, 80)}`);
       return null;
     }
     const column = m[1].toUpperCase() === "ROWID" ? "m.rowid" : "m.guid";

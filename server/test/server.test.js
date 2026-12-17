@@ -207,6 +207,26 @@ test("incremental sync's where filters: row ids and guids, not the whole history
   assert.equal(odd.status, 200);  // unknown shapes are ignored, never run
 });
 
+test("server search: the app's network search finds text across all history, case-insensitively in any script", async () => {
+  await event({ type: "message", guid: "S-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`],
+    text: "Привет, the Tahoe CABIN is booked", timestamp: 1_500_000_000_000 });
+  await event({ type: "message", guid: "S-2", sender: "mailto:dave@example.com", participants: ["mailto:dave@example.com", `tel:${ME}`],
+    text: "which cabin?" });
+  await waitFor((e) => e.name === "new-message" && e.data.guid === "S-2");
+  // what SearchQueryHelper.runNetwork sends
+  const search = async (term, ...more) => (await (await post("/api/v1/message/query", { limit: 50,
+    with: ["chats", "chats.participants", "attachment", "handle"], where: [
+      { statement: "message.text LIKE :term COLLATE NOCASE", args: { term: `%${term}%` } },
+      { statement: "message.associated_message_guid IS NULL", args: null }, ...more] })).json()).data;
+  assert.deepEqual((await search("cabin")).map((m) => m.guid), ["S-2", "S-1"]);
+  assert.deepEqual((await search("привет")).map((m) => m.guid), ["S-1"]);
+  assert.equal((await search("cabin"))[1].chats[0].guid, `iMessage;-;${BOB}`);
+  assert.deepEqual((await search("cabin", { statement: "chat.guid = :guid", args: { guid: `iMessage;-;${BOB}` } })).map((m) => m.guid), ["S-1"]);
+  assert.deepEqual((await search("cabin", { statement: "handle.id = :addr", args: { addr: "Dave@example.com" } })).map((m) => m.guid), ["S-2"]);
+  assert.deepEqual(await search("cabin", { statement: "message.is_from_me = :isFromMe", args: { isFromMe: 1 } }), []);
+  assert.deepEqual(await search("nothing like this"), []);
+});
+
 test("renaming a group sends it through the engine and shows the event", async () => {
   await event({ type: "message", guid: "RN-1", sender: `tel:${BOB}`, groupId: "RENAME-ME", groupName: "Old",
     participants: [`tel:${BOB}`, `mailto:${CAROL}`, `tel:${ME}`], text: "hi" });

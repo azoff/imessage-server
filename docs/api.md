@@ -74,7 +74,7 @@ All under `/api/v1` unless noted.
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/message/count`, `/message/count/updated`, `/message/count/me` | `?after&before` |
-| POST | `/message/query` | `{ chatGuid?, after?, before?, where?, limit?, offset?, sort? }`. `where` takes the app's shapes only: `message.ROWID` compared to a value (its incremental sync) and `message.guid IN (...)`; others are ignored. `after` and `before` compare the send time (`dateCreated`, ms), as BlueBubbles Server does, so imported history never shows up in a catch-up. Each message includes `chats` |
+| POST | `/message/query` | `{ chatGuid?, after?, before?, where?, limit?, offset?, sort? }`. `where` takes the app's shapes only: `message.ROWID` compared to a value (its incremental sync), `message.guid IN (...)`, and its search: `message.text LIKE :term` (case-insensitive in any script), `message.associated_message_guid IS NULL`, `chat.guid = :guid`, `handle.id = :addr` and `message.is_from_me = :isFromMe`; others are ignored. `after` and `before` compare the send time (`dateCreated`, ms), as BlueBubbles Server does, so imported history never shows up in a catch-up. Each message includes `chats` |
 | GET | `/message/:guid` | |
 | POST | `/message/text` | `{ chatGuid, message, tempGuid?, subject?, effectId?, selectedMessageGuid?, partIndex? }`. The echo carries `tempGuid` |
 | POST | `/message/attachment` | multipart: `attachment` file, `chatGuid`, `tempGuid`, `name`, and optionally `subject`, `effectId`, `selectedMessageGuid`, `partIndex` |
