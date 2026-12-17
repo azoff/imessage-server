@@ -631,8 +631,7 @@ class Engine(private val cfg: Config) {
     }
 
     suspend fun rename(b: JSONObject): JSONObject {
-        val name = b.optString("name").trim()
-        require(name.isNotEmpty()) { "name is required" }
+        val name = b.optString("name").trim() // empty removes the group's name
         val inst = send(b, PushChatMessage.RenameMessage(ChatRenameMessage(name)))
         return JSONObject().put("guid", inst.id)
     }

@@ -63,7 +63,7 @@ All under `/api/v1` unless noted.
 | GET | `/chat/count` | |
 | POST | `/chat/query` | `{ limit, offset, with: ["lastMessage", "participants"] }` |
 | GET | `/chat/:guid` | |
-| PUT | `/chat/:guid` | `{ displayName }`: rename a group, sent to everyone; emits `group-name-change` |
+| PUT | `/chat/:guid` | `{ displayName }`: rename a group, sent to everyone (an empty name removes it); emits `group-name-change` |
 | GET | `/chat/:guid/message` | `?limit&offset&after&before&sort` |
 | POST | `/chat/new` | `{ addresses: [...], message }`: start a chat (and send the first message) |
 | POST | `/chat/:guid/read`, `/chat/:guid/unread` | |
@@ -198,6 +198,6 @@ Participant changes in a group arrive as a `new-message` with `itemType: 1`.
 ```
 
 Tapbacks are messages whose `associatedMessageGuid` is `p:<part>/<target guid>`
-and whose `associatedMessageType` is the reaction (a `-` prefix removes it).
+and whose `associatedMessageType` is the reaction (a `-` prefix removes it). Emoji tapbacks, which the released apps can't name, arrive as plain messages reading "Reacted 🔥 to “…”", as Apple sends them to devices without emoji tapbacks.
 An unsend sets `dateEdited` and lists the part in
 `messageSummaryInfo[0].retractedParts`.

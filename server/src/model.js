@@ -2,9 +2,10 @@
 // (database/io/{chat,message,handle,attachment}.dart, app 2.1.6).
 import { createHash } from "node:crypto";
 
-// Clients read emoji tapbacks as Apple's raw type ids, the emoji beside them in associatedMessageEmoji
-const EMOJI_TYPES = { emoji: "2006", "-emoji": "3006" };
-const wireType = (t) => EMOJI_TYPES[t] ?? t;
+// The released apps (2.1.x) name only the six classic tapbacks; any other type reads "<name> null …".
+// Emoji tapbacks go to them as Apple sends them to devices without emoji tapbacks: a text, "Reacted 🔥 to “…”".
+const EMOJI_TAPBACKS = new Set(["emoji", "-emoji"]);
+const quote = (s) => { const t = s.replace(/\ufffc/g, "").replace(/\s+/g, " ").trim(); return t && `“${t.length > 80 ? t.slice(0, 79) + "…" : t}”`; };
 
 /** tel:/mailto: URIs and loose numbers to E.164 / lowercased email. */
 export function normalizeAddress(raw) {
@@ -231,6 +232,16 @@ export class Model {
     };
   }
 
+  emojiTapbackText(m) {
+    const target = this.q.msgByGuid.get(String(m.associated_guid ?? "").replace(/^(p:\d+\/|bp:)/, ""));
+    const atts = target ? this.q.attsForMsg.all(target.rowid) : [];
+    const what = quote(target?.text ?? "") || (!atts.length ? "a message"
+      : atts.every((a) => /^image\//.test(a.mime_type ?? "")) ? "an image" : "an attachment");
+    const emoji = m.associated_emoji || "an emoji";
+    const text = m.associated_type === "emoji" ? `Reacted ${emoji} to ${what}` : `Removed ${m.associated_emoji ? "a " + emoji : "a reaction"} from ${what}`;
+    return { text, associatedMessageGuid: null, associatedMessageType: null, associatedMessageEmoji: null };
+  }
+
   messageJson(m, { withChats = true, withHandle = true, withAttachments = true, tempGuid } = {}) {
     const handle = m.handle_rowid ? this.q.handleById.get(m.handle_rowid) : null;
     const atts = withAttachments ? this.q.attsForMsg.all(m.rowid) : [];
@@ -255,7 +266,7 @@ export class Model {
       balloonBundleId: null,
       associatedMessageGuid: m.associated_guid,
       associatedMessagePart: null,
-      associatedMessageType: wireType(m.associated_type),
+      associatedMessageType: m.associated_type,
       associatedMessageEmoji: m.associated_emoji,
       expressiveSendStyleId: m.effect,
       threadOriginatorGuid: m.thread_guid,
@@ -270,6 +281,7 @@ export class Model {
       didNotifyRecipient: false,
       hasDdResults: false,
     };
+    if (EMOJI_TAPBACKS.has(m.associated_type)) Object.assign(json, this.emojiTapbackText(m));
     if (withHandle) json.handle = this.handleJson(handle);
     if (withChats) json.chats = [this.chatJson(this.q.chatById.get(m.chat_rowid), { withParticipants: true })];
     if (tempGuid) json.tempGuid = tempGuid;

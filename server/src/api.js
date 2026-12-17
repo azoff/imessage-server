@@ -114,13 +114,13 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     if (!chat) return;
     const name = String(req.body?.displayName ?? "").trim();
     if (chat.style !== STYLE_GROUP) return fail(res, 400, "Only group chats have names", "Validation Error");
-    if (!name) return fail(res, 400, "displayName is required", "Validation Error");
+    // an empty name removes it, as Messages does
     if (name === (chat.display_name ?? "")) return ok(res, model.chatJson(chat, { withParticipants: true }));
     const sent = await engine.post("/rename", { ...model.sendTarget(chat), name });
     const now = Date.now();
-    db.prepare("UPDATE chat SET display_name = ? WHERE rowid = ?").run(name, chat.rowid);
+    db.prepare("UPDATE chat SET display_name = ? WHERE rowid = ?").run(name || null, chat.rowid);
     db.prepare(`INSERT INTO message (guid, chat_rowid, is_from_me, date_created, date_updated, item_type, group_title)
-      VALUES (?, ?, 1, ?, ?, 2, ?) ON CONFLICT(guid) DO NOTHING`).run(sent.guid, chat.rowid, now, now, name);
+      VALUES (?, ?, 1, ?, ?, 2, ?) ON CONFLICT(guid) DO NOTHING`).run(sent.guid, chat.rowid, now, now, name || null);
     const json = model.messageJson(model.q.msgByGuid.get(sent.guid));
     io.emit("new-message", json);
     io.emit("group-name-change", json);

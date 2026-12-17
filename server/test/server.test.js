@@ -245,6 +245,16 @@ test("renaming a group sends it through the engine and shows the event", async (
   const solo = await fetch(`${base}/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}?password=${PW}`, { method: "PUT",
     headers: { "Content-Type": "application/json" }, body: JSON.stringify({ displayName: "x" }) });
   assert.equal(solo.status, 400);
+  // an empty name removes it
+  const cleared = await (await fetch(`${base}/api/v1/chat/${guid}?password=${PW}`, { method: "PUT",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ displayName: "" }) })).json();
+  assert.equal(cleared.status, 200);
+  assert.equal(cleared.data.displayName, "");
+  assert.equal(engineCalls.findLast((c) => c.path === "/rename").body.name, "");
+  const ev2 = await waitFor((e) => e.name === "group-name-change" && e.data.groupTitle === null);
+  assert.equal(ev2.data.itemType, 2);
+  await fetch(`${base}/api/v1/chat/${guid}?password=${PW}`, { method: "PUT",  // named again: a nameless group with
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ displayName: "Ski trip" }) });  // these members is the next test's
 });
 
 test("a group message makes a group chat keyed by its group id", async () => {
@@ -334,8 +344,14 @@ test("tapbacks, edits and unsends", async () => {
   await event({ type: "react", guid: "R-2", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "SENT-1",
     targetPart: 0, reaction: "🔥", enable: true });
   const em = await waitFor((e) => e.name === "new-message" && e.data.guid === "R-2");
-  assert.equal(em.data.associatedMessageType, "2006");  // the app has no verb for "emoji": it showed "Bob null …"
-  assert.equal(em.data.associatedMessageEmoji, "🔥");
+  // the released apps have no verb for these ("Bob null …"): a text, as Apple sends to devices without emoji tapbacks
+  assert.equal(em.data.associatedMessageType, null);
+  assert.equal(em.data.associatedMessageGuid, null);
+  assert.match(em.data.text, /^Reacted 🔥 to “.+”$/);
+  await event({ type: "react", guid: "R-3", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "SENT-1",
+    targetPart: 0, reaction: "🔥", enable: false });
+  const gone = await waitFor((e) => e.name === "new-message" && e.data.guid === "R-3");
+  assert.match(gone.data.text, /^Removed a 🔥 from “.+”$/);
 
   await event({ type: "edit", guid: "E-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "IN-1",
     part: 0, text: "hi there (edited)" });
