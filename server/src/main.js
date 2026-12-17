@@ -136,7 +136,8 @@ const fcm = new Fcm({ db, dir: FIREBASE_DIR });
 const events = bus(io, fcm); // every event: open sockets + sleeping phones
 const late = {};
 const scheduler = new Scheduler({ db, model, sendText: (args) => late.sendText(args) });
-const { router, sendText } = buildApi({ db, model, engine, scheduler, io: events, fcm, attachmentsDir: ATTACHMENTS_DIR, info: { version: VERSION } });
+const { router, sendText } = buildApi({ db, model, engine, scheduler, io: events, fcm, attachmentsDir: ATTACHMENTS_DIR, info: { version: VERSION },
+  readReceipts: env("READ_RECEIPTS", "0") === "1" });
 late.sendText = sendText;
 app.use("/api/v1", router);
 app.use("/api/v2", buildApiV2({ db, model, engine }));

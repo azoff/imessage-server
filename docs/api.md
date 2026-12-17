@@ -66,7 +66,7 @@ All under `/api/v1` unless noted.
 | PUT | `/chat/:guid` | `{ displayName }`: rename a group, sent to everyone (an empty name removes it); emits `group-name-change` |
 | GET | `/chat/:guid/message` | `?limit&offset&after&before&sort` |
 | POST | `/chat/new` | `{ addresses: [...], message }`: start a chat (and send the first message) |
-| POST | `/chat/:guid/read`, `/chat/:guid/unread` | |
+| POST | `/chat/:guid/read`, `/chat/:guid/unread` | tells the other clients (`chat-read-status-changed`); `/read` sends a read receipt only with `READ_RECEIPTS=1` |
 | POST / DELETE | `/chat/:guid/typing` | start / stop our typing indicator |
 
 ### Messages

@@ -371,6 +371,7 @@ test("typing and read state", async () => {
   assert.equal(engineCalls.findLast((c) => c.path === "/typing").body.typing, true);
   assert.equal((await post(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}/read`)).status, 200);
   await waitFor((e) => e.name === "chat-read-status-changed" && e.data.read === true);
+  assert.equal(engineCalls.some((c) => c.path === "/read"), false, "reading syncs our devices; no receipt unless READ_RECEIPTS=1");
 });
 
 test("typing ends with their message, or times out", async () => {

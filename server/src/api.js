@@ -23,7 +23,7 @@ const splitWith = (w) => (Array.isArray(w) ? w : String(w ?? "").split(","))
 const int = (v, d) => (v === undefined || v === null || v === "" || Number.isNaN(Number(v)) ? d : Number(v));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir, info }) {
+export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir, info, readReceipts = false }) {
   const r = express.Router();
   const upload = multer({ dest: path.join(attachmentsDir, "incoming-uploads"), limits: { fileSize: 100 * 1024 * 1024 } });
   const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -147,6 +147,7 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     if (!chat) return;
     db.prepare("UPDATE chat SET last_read_at = ? WHERE rowid = ?").run(Date.now(), chat.rowid);
     io.emit("chat-read-status-changed", { chatGuid: chat.guid, read: true });
+    if (!readReceipts) return ok(res, null); // syncs our own devices only; READ_RECEIPTS=1 tells the sender too
     const last = db.prepare("SELECT guid FROM message WHERE chat_rowid = ? AND is_from_me = 0 ORDER BY date_created DESC LIMIT 1").get(chat.rowid);
     if (last) await engine.post("/read", { ...model.sendTarget(chat), target: last.guid }).catch(() => {});
     ok(res, null);
