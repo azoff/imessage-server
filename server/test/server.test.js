@@ -6,7 +6,7 @@ import http from "node:http";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { io as connect } from "socket.io-client";
 
@@ -490,6 +490,30 @@ test("attachments download only from the attachments dir", async () => {
   assert.equal(dl.status, 200);
   assert.equal(await dl.text(), "jpegbytes");
   assert.equal((await get("/api/v1/attachment/ATT-EVIL/download")).status, 404);
+});
+
+test("voice messages (Opus in CAF) are listed and downloaded as .m4a", async () => {
+  const dir = path.join(tmp, "att", "ATT-CAF");
+  fs.mkdirSync(dir, { recursive: true });
+  const caf = path.join(dir, "Audio Message.caf");
+  const ffmpeg = spawnSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=1", "-c:a", "pcm_s16le", "-f", "caf", caf]);
+  const real = ffmpeg.status === 0;  // without ffmpeg (a dev box), conversion falls back to the original
+  if (!real) fs.writeFileSync(caf, "caff");
+  await event({ type: "message", guid: "IN-CAF", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "",
+    attachments: [{ guid: "ATT-CAF", name: "Audio Message.caf", mime: "application/octet-stream", uti: "com.apple.coreaudio-format",
+      size: fs.statSync(caf).size, path: caf }] });
+  const m = await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-CAF");
+  assert.equal(m.data.attachments[0].mimeType, "audio/mp4");
+  assert.equal(m.data.attachments[0].transferName, "Audio Message.m4a");
+  const dl = await get("/api/v1/attachment/ATT-CAF/download");
+  assert.equal(dl.status, 200);
+  const body = Buffer.from(await dl.arrayBuffer());
+  if (real) {
+    assert.equal(dl.headers.get("content-type"), "audio/mp4");
+    assert.equal(body.subarray(4, 8).toString(), "ftyp");
+    assert.ok(fs.existsSync(`${caf}.display.m4a`), "kept for next time");
+  } else assert.equal(body.toString(), "caff");
+  assert.equal((await get("/api/v1/attachment/ATT-CAF/download?original=true")).headers.get("content-type"), "application/octet-stream");
 });
 
 test("HEIC photos: as-is for clients that read HEIC, JPEG for the desktop apps", async () => {

@@ -1,6 +1,7 @@
 // Chats, handles and messages in the shapes the BlueBubbles client parses
 // (database/io/{chat,message,handle,attachment}.dart, app 2.1.6).
 import { createHash } from "node:crypto";
+import { isCaf, m4aName, M4A } from "./audio.js";
 
 // The released apps (2.1.x) name only the six classic tapbacks; any other type reads "<name> null …".
 // Emoji tapbacks go to them as Apple sends them to devices without emoji tapbacks: a text, "Reacted 🔥 to “…”".
@@ -218,9 +219,9 @@ export class Model {
     return {
       originalROWID: a.rowid,
       guid: a.guid,
-      uti: a.uti ?? "public.data",
-      mimeType: a.mime_type,
-      transferName: a.transfer_name,
+      // voice messages are listed as the .m4a their download is
+      ...(isCaf(a) ? { ...M4A, transferName: m4aName(a.transfer_name) }
+        : { uti: a.uti ?? "public.data", mimeType: a.mime_type, transferName: a.transfer_name }),
       totalBytes: a.total_bytes,
       isOutgoing: !!a.is_outgoing,
       hideAttachment: false,

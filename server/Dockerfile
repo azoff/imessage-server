@@ -4,8 +4,9 @@ FROM node:22-trixie-slim
 LABEL org.opencontainers.image.source=https://github.com/azoff/imessage-server \
       org.opencontainers.image.description="BlueBubbles-compatible iMessage API server" \
       org.opencontainers.image.licenses=Apache-2.0
-# libheif turns HEIC photos into JPEG for apps that can't show HEIC (src/heic.js); 1.15 in Debian 12 can't read newer iPhone photos
-RUN apt-get update && apt-get install -y --no-install-recommends libheif-examples libheif-plugin-libde265 \
+# libheif turns HEIC photos into JPEG for apps that can't show HEIC (src/heic.js); 1.15 in Debian 12 can't read newer iPhone photos.
+# ffmpeg turns voice messages (Opus in CAF) into .m4a, which every client plays (src/audio.js)
+RUN apt-get update && apt-get install -y --no-install-recommends libheif-examples libheif-plugin-libde265 ffmpeg \
   && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY package.json package-lock.json ./
