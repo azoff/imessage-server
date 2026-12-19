@@ -477,6 +477,19 @@ test("facetime: incoming rings, answer returns a link, outgoing call over v2", a
   assert.match(call.link.url, /facetime\.apple\.com/);
 });
 
+test("facetime: a push the engine couldn't read becomes a notice naming who it may have been", async () => {
+  await event({ type: "message", guid: "FT-HINT", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "call you now" });
+  await event({ type: "facetime-unreadable", at: Date.now(), count: 2, error: "Serde(\"missing field `qal`\")", sessions: [] });
+  const hint = await waitFor((e) => e.name === "new-message" && /^FaceTime: someone may have just called/.test(e.data.text ?? ""));
+  assert.equal(hint.data.handle.address, "notices@server.invalid");
+  assert.match(hint.data.text, new RegExp(`Around then, .*\\${BOB}.* messaged you`));
+  assert.match(hint.data.text, /2× Serde/);
+  await event({ type: "facetime-unreadable", at: Date.now(), count: 1, error: "x",
+    sessions: [{ uuid: "S", isVideo: true, members: [`tel:${ME}`, `mailto:${CAROL}`] }] });
+  const named = await waitFor((e) => e.name === "new-message" && /In the call:/.test(e.data.text ?? ""));
+  assert.match(named.data.text, new RegExp(`In the call: ${CAROL.toLowerCase()}\\.`));
+});
+
 test("attachments download only from the attachments dir", async () => {
   const dir = path.join(tmp, "att", "ATT-1");
   fs.mkdirSync(dir, { recursive: true });

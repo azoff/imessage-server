@@ -221,6 +221,7 @@ class Engine(private val cfg: Config) {
             log("signed in with ${handles.size} handle(s)")
             set("ready")
             history.resumeIfUnfinished()
+            scope.launch(Dispatchers.IO) { watchUnreadableFaceTime() }
         } catch (e: Throwable) {
             log("session failed: $e")
             set("error", e.message ?: e.javaClass.simpleName)
@@ -707,6 +708,54 @@ class Engine(private val cfg: Config) {
             JSONObject().put("type", "facetime").put("uuid", e.guid).put("status", "ended")
         }
         else -> null
+    }
+
+    /**
+     * OpenBubbles drops a FaceTime push it can't parse (a QuickRelay reply without `qal`): it only
+     * logs it, and nothing rings. Its debug log (dataDir/logs) is watched for that, and the server is
+     * told, with the FaceTime sessions known then, so the user hears someone may have called.
+     */
+    private suspend fun watchUnreadableFaceTime() {
+        val file = File(cfg.dataDir, "logs/java_rCURRENT.log")
+        val hit = Regex("""Parsing QuickRelay message failed (.+)!|ft err (.+)""")
+        var offset = if (file.exists()) file.length() else 0L
+        var first = 0L
+        var count = 0
+        var error = ""
+        while (true) {
+            delay(5_000)
+            runCatching {
+                val size = file.length()
+                if (size < offset) offset = 0 // rotated
+                if (size > offset) {
+                    java.io.RandomAccessFile(file, "r").use { f ->
+                        f.seek(offset)
+                        val bytes = ByteArray(minOf(size - offset, 4L shl 20).toInt()).also { f.readFully(it) }
+                        val text = String(bytes, Charsets.UTF_8)
+                        val end = text.lastIndexOf('\n') + 1
+                        offset += text.substring(0, end).toByteArray(Charsets.UTF_8).size
+                        for (line in text.substring(0, end).lineSequence()) {
+                            val m = hit.find(line) ?: continue
+                            if (count == 0) first = System.currentTimeMillis()
+                            count++
+                            error = (m.groupValues[1].ifEmpty { m.groupValues[2] }).take(200)
+                        }
+                    }
+                }
+            }.onFailure { log("FaceTime log watch: ${it.message}") }
+            // a call sends a few of these over half a minute: one report for them all
+            if (count > 0 && System.currentTimeMillis() - first > 45_000) {
+                val sessions = JSONArray()
+                runCatching { ftSessions(live()) }.getOrDefault(emptyList()).forEach { s ->
+                    sessions.put(JSONObject().put("uuid", s.groupId).put("isVideo", s.isVideo)
+                        .put("members", JSONArray(s.members.map { it.handle })))
+                }
+                log("FaceTime: $count unreadable push(es): $error")
+                deliver(JSONObject().put("type", "facetime-unreadable").put("at", first).put("count", count)
+                    .put("error", error).put("sessions", sessions))
+                count = 0
+            }
+        }
     }
 
     /** Incoming call: a link to the ringing session; the browser's request to join is approved when it arrives. */

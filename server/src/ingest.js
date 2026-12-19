@@ -77,6 +77,7 @@ export class Ingest {
       case "participants": return this.participants(ev);
       case "send-failed": return this.sendFailed(ev);
       case "facetime": return this.facetime(ev);
+      case "facetime-unreadable": return this.facetimeUnreadable(ev);
       case "history": return this.history(ev);
       default: return; // unknown types are acked and dropped
     }
@@ -322,6 +323,27 @@ export class Ingest {
       if (p && p.startsWith(this.attachmentsDir + "/")) fs.rmSync(path.dirname(p), { recursive: true, force: true });
     }
     if (gone || chats) console.log(`[ingest] history window: removed ${gone} older message(s) and ${chats} empty chat(s)`);
+  }
+
+  /** A FaceTime push the engine couldn't read, so nothing rang: a notice naming who it may have been. */
+  facetimeUnreadable(ev) {
+    const mine = new Set(this.model.myHandles);
+    const name = (address) => {
+      const a = normalizeAddress(address);
+      const c = this.db.prepare("SELECT first_name, last_name, display_name FROM contact WHERE phones LIKE ? OR emails LIKE ? LIMIT 1")
+        .get(`%"${a}"%`, `%"${a}"%`);
+      return (c && (c.display_name || [c.first_name, c.last_name].filter(Boolean).join(" "))) || a;
+    };
+    const list = (xs) => xs.length < 3 ? xs.join(" and ") : `${xs.slice(0, -1).join(", ")} and ${xs.at(-1)}`;
+    const inCall = [...new Set((ev.sessions ?? []).flatMap((s) => s.members ?? []).map(normalizeAddress))].filter((a) => !mine.has(a));
+    const at = Number(ev.at) || Date.now();
+    const recent = this.db.prepare(`SELECT h.address FROM message m JOIN handle h ON h.rowid = m.handle_rowid
+      WHERE m.is_from_me = 0 AND m.date_created BETWEEN ? AND ? AND h.address != ?
+      GROUP BY h.address ORDER BY MAX(m.date_created) DESC LIMIT 3`).all(at - 5 * 60_000, at + 60_000, this.model.noticeAddress).map((r) => r.address);
+    const who = inCall.length ? `In the call: ${list(inCall.map(name))}.`
+      : recent.length ? `No caller was named. Around then, ${list(recent.map(name))} messaged you.`
+      : "No caller was named, and no one messaged you around then.";
+    this.notice(`FaceTime: someone may have just called you, but the call couldn't be read, so nothing rang. ${who}\n(${ev.count ?? 1}× ${ev.error ?? "unreadable FaceTime push"})`);
   }
 
   facetime(ev) {
