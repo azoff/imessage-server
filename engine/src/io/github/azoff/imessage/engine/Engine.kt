@@ -711,17 +711,25 @@ class Engine(private val cfg: Config) {
     }
 
     /**
-     * OpenBubbles drops a FaceTime push it can't parse (a QuickRelay reply without `qal`): it only
-     * logs it, and nothing rings. Its debug log (dataDir/logs) is watched for that, and the server is
-     * told, with the FaceTime sessions known then, so the user hears someone may have called.
+     * OpenBubbles drops a push on Apple's relay topic it can't parse as a FaceTime allocation (one
+     * without `qal`): it only logs it, and nothing rings. FaceTime calls send those, and so does Find My
+     * while someone watches this device's location live (each comes with a Find My push, every 30 s).
+     * Its debug log (dataDir/logs) is watched for them, and the server is told which it looked like.
      */
     private suspend fun watchUnreadableFaceTime() {
         val file = File(cfg.dataDir, "logs/java_rCURRENT.log")
-        val hit = Regex("""Parsing QuickRelay message failed (.+)!|ft err (.+)""")
+        val stamp = Regex("""^\[(\d{4}-\d\d-\d\d) (\d\d:\d\d:\d\d\.\d+) \+00:00\]""")
+        val relay = Regex("""Parsing QuickRelay message failed (.+)!""")
+        val findMy = Regex("""Got findmy payload|FMF import error""")
+        fun at(line: String) = stamp.find(line)?.let {
+            runCatching { java.time.Instant.parse("${it.groupValues[1]}T${it.groupValues[2]}Z").toEpochMilli() }.getOrNull()
+        }
         var offset = if (file.exists()) file.length() else 0L
-        var first = 0L
-        var count = 0
+        val relays = mutableListOf<Long>()
+        val findMys = ArrayDeque<Long>()
         var error = ""
+        var firstSeen = 0L
+        var findMyQuietUntil = 0L
         while (true) {
             delay(5_000)
             runCatching {
@@ -731,29 +739,32 @@ class Engine(private val cfg: Config) {
                     java.io.RandomAccessFile(file, "r").use { f ->
                         f.seek(offset)
                         val bytes = ByteArray(minOf(size - offset, 4L shl 20).toInt()).also { f.readFully(it) }
-                        val text = String(bytes, Charsets.UTF_8)
-                        val end = text.lastIndexOf('\n') + 1
-                        offset += text.substring(0, end).toByteArray(Charsets.UTF_8).size
-                        for (line in text.substring(0, end).lineSequence()) {
-                            val m = hit.find(line) ?: continue
-                            if (count == 0) first = System.currentTimeMillis()
-                            count++
-                            error = (m.groupValues[1].ifEmpty { m.groupValues[2] }).take(200)
+                        val end = bytes.lastIndexOf('\n'.code.toByte()) + 1
+                        offset += end
+                        for (line in String(bytes, 0, end, Charsets.UTF_8).lineSequence()) {
+                            val t = at(line) ?: continue
+                            if (findMy.containsMatchIn(line)) findMys.addLast(t)
+                            val m = relay.find(line) ?: continue
+                            if (relays.isEmpty()) firstSeen = System.currentTimeMillis()
+                            relays += t
+                            error = m.groupValues[1].take(200)
                         }
                     }
                 }
-            }.onFailure { log("FaceTime log watch: ${it.message}") }
-            // a call sends a few of these over half a minute: one report for them all
-            if (count > 0 && System.currentTimeMillis() - first > 45_000) {
-                val sessions = JSONArray()
-                runCatching { ftSessions(live()) }.getOrDefault(emptyList()).forEach { s ->
-                    sessions.put(JSONObject().put("uuid", s.groupId).put("isVideo", s.isVideo)
-                        .put("members", JSONArray(s.members.map { it.handle })))
+            }.onFailure { log("relay log watch: ${it.message}") }
+            while (findMys.size > 500) findMys.removeFirst()
+            // a call or a Find My session sends several over half a minute: one report for them all
+            if (relays.isNotEmpty() && System.currentTimeMillis() - firstSeen > 45_000) {
+                val paired = relays.count { r -> findMys.any { kotlin.math.abs(it - r) <= 3_000 } }
+                val kind = if (paired * 2 >= relays.size) "findmy" else "facetime"
+                val now = System.currentTimeMillis()
+                log("relay: ${relays.size} unreadable push(es), $paired with Find My: $kind")
+                if (kind == "facetime" || now >= findMyQuietUntil) {
+                    if (kind == "findmy") findMyQuietUntil = now + 15 * 60_000 // a viewing lasts minutes: say it once
+                    deliver(JSONObject().put("type", "facetime-unreadable").put("kind", kind).put("at", relays.first())
+                        .put("count", relays.size).put("error", error))
                 }
-                log("FaceTime: $count unreadable push(es): $error")
-                deliver(JSONObject().put("type", "facetime-unreadable").put("at", first).put("count", count)
-                    .put("error", error).put("sessions", sessions))
-                count = 0
+                relays.clear()
             }
         }
     }

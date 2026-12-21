@@ -477,17 +477,16 @@ test("facetime: incoming rings, answer returns a link, outgoing call over v2", a
   assert.match(call.link.url, /facetime\.apple\.com/);
 });
 
-test("facetime: a push the engine couldn't read becomes a notice naming who it may have been", async () => {
+test("relay pushes the engine couldn't read: a possible FaceTime call, or Find My watching our location", async () => {
   await event({ type: "message", guid: "FT-HINT", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "call you now" });
-  await event({ type: "facetime-unreadable", at: Date.now(), count: 2, error: "Serde(\"missing field `qal`\")", sessions: [] });
-  const hint = await waitFor((e) => e.name === "new-message" && /^FaceTime: someone may have just called/.test(e.data.text ?? ""));
+  await event({ type: "facetime-unreadable", kind: "facetime", at: Date.now(), count: 2, error: "Serde(\"missing field `qal`\")" });
+  const hint = await waitFor((e) => e.name === "new-message" && /^FaceTime: a call may have just come in/.test(e.data.text ?? ""));
   assert.equal(hint.data.handle.address, "notices@server.invalid");
   assert.match(hint.data.text, new RegExp(`Around then, .*\\${BOB}.* messaged you`));
   assert.match(hint.data.text, /2× Serde/);
-  await event({ type: "facetime-unreadable", at: Date.now(), count: 1, error: "x",
-    sessions: [{ uuid: "S", isVideo: true, members: [`tel:${ME}`, `mailto:${CAROL}`] }] });
-  const named = await waitFor((e) => e.name === "new-message" && /In the call:/.test(e.data.text ?? ""));
-  assert.match(named.data.text, new RegExp(`In the call: ${CAROL.toLowerCase()}\\.`));
+  await event({ type: "facetime-unreadable", kind: "findmy", at: Date.now(), count: 4, error: "x" });
+  const fm = await waitFor((e) => e.name === "new-message" && /^Find My:/.test(e.data.text ?? ""));
+  assert.match(fm.data.text, /viewing your location live/);
 });
 
 test("attachments download only from the attachments dir", async () => {
