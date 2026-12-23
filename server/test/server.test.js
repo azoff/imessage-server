@@ -89,7 +89,7 @@ before(async () => {
     env: { ...process.env, BB_PASSWORD: PW, IMESSAGE_ENGINE_TOKEN: TOKEN, DATA_DIR: path.join(tmp, "data"),
       ATTACHMENTS_DIR: path.join(tmp, "att"), PORT: String(PORT), INTERNAL_PORT: String(INTERNAL),
       ENGINE_URL: `http://127.0.0.1:${ENGINE}`, TYPING_TIMEOUT_MS: "400", CLEAR_ERRORS_DELAY_MS: "600000",
-      NOTICE_TOKEN: "notice-token" },
+      NOTICE_TOKEN: "notice-token", READ_REPLAY_DELAY_MS: "100" },
     stdio: ["ignore", "inherit", "inherit"],
   });
   for (let i = 0; i < 100; i++) {
@@ -372,6 +372,14 @@ test("typing and read state", async () => {
   assert.equal((await post(`/api/v1/chat/${encodeURIComponent(`iMessage;-;${BOB}`)}/read`)).status, 200);
   await waitFor((e) => e.name === "chat-read-status-changed" && e.data.read === true);
   assert.equal(engineCalls.some((c) => c.path === "/read"), false, "reading syncs our devices; no receipt unless READ_RECEIPTS=1");
+  // a socket that (re)connects hears the reads it missed
+  const late = connect(base, { query: { guid: PW }, transports: ["websocket"] });
+  const replayed = await new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error("no read replay")), 3000);
+    late.on("chat-read-status-changed", (d) => { if (d.chatGuid === `iMessage;-;${BOB}`) { clearTimeout(t); resolve(d); } });
+  });
+  late.close();
+  assert.equal(replayed.read, true);
 });
 
 test("typing ends with their message, or times out", async () => {

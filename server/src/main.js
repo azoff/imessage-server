@@ -115,11 +115,19 @@ function socketAllowed(req, done) {
   if (!authFailLimit(ip)) authFailed.set(ip, Date.now() + 15 * 60_000);
   done("Unauthorized", false);
 }
+const recentlyRead = db.prepare(`SELECT c.guid FROM chat c WHERE c.last_read_at >= ?
+  AND c.last_read_at >= COALESCE((SELECT MAX(m.date_created) FROM message m WHERE m.chat_rowid = c.rowid AND m.is_from_me = 0), 0)`);
 const io = new SocketServer(server, { cors: { origin: false }, maxHttpBufferSize: 1e6, pingInterval: 25_000, pingTimeout: 30_000,
   allowRequest: socketAllowed });
 io.on("connection", (socket) => {
   if (needsJpeg(socket.handshake.headers)) socket.join(JPEG_ROOM);
   console.log(`[socket] client connected (${io.engine.clientsCount} open)`);
+  // While its socket sleeps, the phone app ignores read pushes if its UI is still running, so chats
+  // read elsewhere stay unread there. Replay the last day's reads to each socket that (re)connects.
+  setTimeout(() => {
+    if (!socket.connected) return;
+    for (const { guid } of recentlyRead.all(Date.now() - 86_400_000)) socket.emit("chat-read-status-changed", { chatGuid: guid, read: true });
+  }, Number(env("READ_REPLAY_DELAY_MS", "1500")));
   socket.on("disconnect", (reason) => console.log(`[socket] client disconnected: ${reason} (${io.engine.clientsCount} open)`));
   // The BlueBubbles app's heartbeat: every 30 s it emits get-fcm-client and rebuilds the
   // socket after two missed acks. Answered like BlueBubbles Server does.
