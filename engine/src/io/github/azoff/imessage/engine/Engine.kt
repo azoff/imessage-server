@@ -156,6 +156,7 @@ class Engine(private val cfg: Config) {
     private val phoneDone = Channel<Unit>(Channel.CONFLATED)
 
     private lateinit var pipeline: EventPipeline
+    private val connection by lazy { Connection(File(cfg.dataDir, "logs/java_rCURRENT.log"), ::log) }
 
     /** Messages in iCloud: keychain join and history import (History.kt). */
     val history = History(cfg.dataDir, cfg.attachmentsDir, scope, ::live, ::postEvent, ::log, cfg.historyDays)
@@ -177,6 +178,7 @@ class Engine(private val cfg: Config) {
     fun status(): JSONObject = JSONObject()
         .put("state", state)
         .put("handles", JSONArray(handles))
+        .put("connection", connection.status())
         .apply { detail?.let { put("detail", it) } }
         .put("phone", JSONObject().apply {
             phoneRequest?.let { put("request", it) }
@@ -200,11 +202,13 @@ class Engine(private val cfg: Config) {
     suspend fun run() {
         try {
             cfg.dataDir.mkdirs()
+            scope.launch { connection.watch() }
             doFirstTimeInit(path)
             setupSoftwareKeystore(path)
             pipeline = EventPipeline(File(cfg.dataDir, "journal").path)
             pipeline.setReceiver(object : MessageReceiver {
                 override fun onMessage(id: String, event: PushEvent) {
+                    connection.up()
                     scope.launch { onEvent(id, event) }
                 }
             })
@@ -473,7 +477,7 @@ class Engine(private val cfg: Config) {
         // Answer from the handle the message was sent to.
         val mine = conv?.participants?.firstOrNull { p -> handles.any { plain(it).equals(plain(p), true) } }
             ?: handles.firstOrNull() ?: return
-        val receipt = newMsg(ConversationData(listOf(sender), conv?.cvName, conv?.senderGuid, null), mine, PushChatMessage.Delivered)
+        val receipt = newMsg(ConversationData(listOf(sender), conv?.cvName, conv?.senderGuid, null), mine, PushChatMessage.Delivered(false))
             .copy(id = inst.id, target = inst.target)
         sendMessage(s, receipt)
     }
@@ -532,9 +536,9 @@ class Engine(private val cfg: Config) {
                 .put("replyPart", n.replyPart ?: JSONObject.NULL)
                 .put("attachments", atts)
         }
-        is PushChatMessage.React -> when (val r = m.v1.reaction) {
+        is PushChatMessage.React -> when (val r = m.v2.reaction) {
             is ReactMessageType.React -> base("react", inst)
-                .put("target", m.v1.toUuid)
+                .put("target", m.v2.toUuid)
                 .put("targetPart", 0)
                 .put("reaction", reactionName(r.reaction))
                 .put("enable", r.enable)
@@ -669,9 +673,9 @@ class Engine(private val cfg: Config) {
     }
 
     suspend fun react(b: JSONObject): JSONObject {
-        val msg = ReactMessage(b.getString("target"), b.optLong("targetPart", 0).toULong(),
+        val msg = ReactMessage(b.getString("target"), b.optLong("targetPart", 0).toULong(), false,
             ReactMessageType.React(reactionOf(b.getString("reaction")), b.optBoolean("enable", true)), b.optString("targetText"), null)
-        val inst = send(b, PushChatMessage.React(msg))
+        val inst = send(b, PushChatMessage.React(MessageType.IMessage, msg))
         return JSONObject().put("guid", inst.id)
     }
 
@@ -699,7 +703,7 @@ class Engine(private val cfg: Config) {
     }
 
     suspend fun read(b: JSONObject): JSONObject {
-        val inst = newMsg(conversation(b), sender(b), PushChatMessage.Read)
+        val inst = newMsg(conversation(b), sender(b), PushChatMessage.Read(false))
         b.optString("target").ifBlank { null }?.let { inst.id = it }
         sendMessage(live(), inst)
         return JSONObject().put("ok", true)
@@ -1094,14 +1098,21 @@ fun serve(engine: Engine, cfg: Config): HttpServer {
     return server
 }
 
-/** `--healthcheck`: the compose probe (the image has no curl). */
+/** `--healthcheck`: the compose probe (the image has no curl). What it prints becomes the health log. */
 fun healthcheck(port: Int): Nothing {
-    val ok = runCatching {
+    val problem = runCatching {
         val req = HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port/status"))
             .header("X-Engine-Token", System.getenv("IMESSAGE_ENGINE_TOKEN") ?: "").timeout(Duration.ofSeconds(4)).build()
-        HttpClient.newHttpClient().send(req, HttpResponse.BodyHandlers.discarding()).statusCode() == 200
-    }.getOrDefault(false)
-    exitProcess(if (ok) 0 else 1)
+        val res = HttpClient.newHttpClient().send(req, HttpResponse.BodyHandlers.ofString())
+        val connection = if (res.statusCode() == 200) JSONObject(res.body()).optJSONObject("connection") else null
+        when {
+            res.statusCode() != 200 -> "status: HTTP ${res.statusCode()}"
+            connection?.optBoolean("down") == true -> "can't reconnect to Apple, still trying: ${connection.optString("error")}"
+            else -> null
+        }
+    }.getOrElse { "no answer: ${it.javaClass.simpleName}" }
+    problem?.let { println(it) }
+    exitProcess(if (problem == null) 0 else 1)
 }
 
 fun main(args: Array<String>) {

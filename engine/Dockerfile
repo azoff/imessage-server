@@ -8,8 +8,8 @@
 # bump of all three ARGs, and may break the engine: it calls the backend's
 # internal bindings, which carry no stability promise.
 ARG OB_VERSION=2.0.0+236
-ARG OB_RELEASE=v2.0.0+206
-ARG OB_SHA256=fa22fc8c856520147de0c1e044f20ef9d213d711b90e93011d75eac9578567cc
+ARG OB_RELEASE=v2.0.0+210
+ARG OB_SHA256=039bbebe4c31aa32b4d16d891b1a88841e7c418419a6315a9ec516ff7c7605e7
 
 FROM eclipse-temurin:21-jdk-noble@sha256:43151467884a80872f6b3683c08969a8d07188ce3d0c357da52bb7e931c350c1 AS ob
 ARG OB_VERSION
@@ -45,11 +45,8 @@ RUN /opt/kotlinc/bin/kotlinc -jvm-target 21 -no-stdlib -Werror \
 FROM eclipse-temurin:21-jre-noble@sha256:d8c4be3c3bfbb003cf84ce7ad32dd73533cee8f21bd8a0a1f9a38eaddcdfd443
 COPY --from=ob /ob /opt/openbubbles
 COPY --from=build /engine.jar /opt/openbubbles/engine.jar
-RUN printf '%s\n' '#!/bin/sh' \
-      'exec java -Djna.library.path=/opt/openbubbles/lib -Djava.library.path=/opt/openbubbles/lib -Djna.tmpdir=/tmp \' \
-      '  -cp "/opt/openbubbles/engine.jar:$(ls /opt/openbubbles/lib/*.jar | tr "\n" ":")" io.github.azoff.imessage.engine.EngineKt "$@"' \
-      > /usr/local/bin/imessage-engine \
- && chmod 755 /usr/local/bin/imessage-engine
+COPY launch.sh /usr/local/bin/imessage-engine
+RUN chmod 755 /usr/local/bin/imessage-engine
 USER 1000:1000
 EXPOSE 3021
 HEALTHCHECK --interval=30s --timeout=6s --start-period=30s CMD ["/usr/local/bin/imessage-engine", "--healthcheck"]
