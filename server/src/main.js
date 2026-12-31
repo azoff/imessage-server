@@ -16,6 +16,7 @@ import { Engine } from "./engine.js";
 import { Ingest } from "./ingest.js";
 import { Scheduler } from "./scheduler.js";
 import { buildApi, buildApiV2, fail } from "./api.js";
+import { Files } from "./files.js";
 import { Fcm, bus, JPEG_ROOM } from "./fcm.js";
 import { needsJpeg } from "./heic.js";
 
@@ -142,9 +143,10 @@ io.on("connection", (socket) => {
 // The scheduler sends through the API's sendText, and the API serves the scheduler's routes.
 const fcm = new Fcm({ db, dir: FIREBASE_DIR });
 const events = bus(io, fcm); // every event: open sockets + sleeping phones
+const files = new Files({ db, engine });
 const late = {};
 const scheduler = new Scheduler({ db, model, sendText: (args) => late.sendText(args) });
-const { router, sendText } = buildApi({ db, model, engine, scheduler, io: events, fcm, attachmentsDir: ATTACHMENTS_DIR, info: { version: VERSION },
+const { router, sendText } = buildApi({ db, model, engine, files, scheduler, io: events, fcm, attachmentsDir: ATTACHMENTS_DIR, info: { version: VERSION },
   readReceipts: env("READ_RECEIPTS", "0") === "1" });
 late.sendText = sendText;
 app.use("/api/v1", router);
@@ -187,7 +189,7 @@ function applyState(st) {
   if (Array.isArray(st.handles)) model.myHandles = st.handles.map(normalizeAddress);
   console.log(`[engine] state ${st.state}${st.detail ? `: ${st.detail}` : ""} (${model.myHandles.length} handle(s))`);
 }
-ingest = new Ingest({ db, model, io: events, attachmentsDir: ATTACHMENTS_DIR, onState: applyState,
+ingest = new Ingest({ db, model, io: events, attachmentsDir: ATTACHMENTS_DIR, files, onState: applyState,
   typingTimeoutMs: Number(env("TYPING_TIMEOUT_MS", "60000")) });
 // Once, and late enough that the clients have reconnected to hear it.
 setTimeout(() => {

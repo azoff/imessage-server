@@ -15,7 +15,7 @@
 //     GET  /findmy/devices /findmy/friends, POST .../refresh
 //     GET  /icloud/status /icloud/devices    Messages in iCloud (History.kt)
 //     POST /rename
-//     POST /icloud/join /icloud/import /icloud/attachment
+//     POST /icloud/join /icloud/import /icloud/attachment /attachment/fetch
 //   engine -> server  POST {SERVER_EVENTS_URL} per inbound event; the journal
 //                     entry is acked only after a 2xx, so nothing is lost.
 //
@@ -47,6 +47,7 @@ import java.util.Base64
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.system.exitProcess
 
 private fun env(name: String, default: String? = null): String =
@@ -58,6 +59,9 @@ private fun log(msg: String) = System.err.println("[engine] $msg")
  * The X-Beeper-Access-Token the OpenBubbles app sends to any registration relay
  * (2.0.0+236, HwInpPage). The app's public built-in value.
  */
+/** An attachment listed as bigger than this is fetched after its message instead of before. */
+private const val INLINE_DOWNLOAD_MAX = 10L * 1024 * 1024
+
 private const val APP_RELAY_TOKEN = "5c175851953ecaf5209185d897591badb6c3e712"
 
 class Config(
@@ -549,22 +553,74 @@ class Engine(private val cfg: Config) {
         else -> null
     }
 
-    /** Downloads an inbound attachment into ATTACHMENTS_DIR/<guid>/<name>; the server serves it from there. */
+    /**
+     * An inbound attachment, saved as ATTACHMENTS_DIR/<guid>/<name>; the server serves it from there.
+     * iPhones send a small preview and the full file as versions of one attachment: the biggest is the
+     * real one. A big one (video) would hold the message up, so it goes out with a null path and its
+     * `mmcs` references, and the server asks for it (/attachment/fetch) once the message is stored.
+     * The same goes for one that couldn't be downloaded.
+     */
     private suspend fun saveAttachment(a: MessageAttachment): JSONObject {
         val guid = UUID.randomUUID().toString().uppercase()
         val name = File(a.name.ifBlank { "attachment" }).name
-        val dir = File(cfg.attachmentsDir, guid).apply { mkdirs() }
-        val file = File(dir, name)
+        val out = JSONObject().put("guid", guid).put("name", name).put("mime", a.mime).put("uti", a.utiType)
+        var file: File? = null
+        var size = 0L
         try {
             when (val t = a.aType) {
-                is AttachmentType.Inline -> file.writeBytes(t.v1)
-                is AttachmentType.Mmcs -> downloadMmcsFile(live(), t.v1.first(), file.path, noProgress)
+                is AttachmentType.Inline -> file = attachmentFile(guid, name).apply { writeBytes(t.v1) }
+                is AttachmentType.Mmcs -> {
+                    val versions = t.v1.sortedByDescending { it.size }
+                    size = versions.firstOrNull()?.size?.toLong() ?: 0L
+                    out.put("mmcs", JSONArray(versions.map(::mmcsJson)))
+                    if (size <= INLINE_DOWNLOAD_MAX) file = downloadBest(versions, guid, name)
+                }
             }
         } catch (e: Exception) {
             log("attachment download failed: ${e.message}")
         }
-        return JSONObject().put("guid", guid).put("name", name).put("mime", a.mime).put("uti", a.utiType)
-            .put("size", if (file.exists()) file.length() else 0).put("path", if (file.exists()) file.path else JSONObject.NULL)
+        return out.put("size", file?.length() ?: size).put("path", file?.path ?: JSONObject.NULL)
+    }
+
+    private fun attachmentFile(guid: String, name: String) = File(File(cfg.attachmentsDir, guid).apply { mkdirs() }, name)
+
+    /** The first version that downloads, biggest first; the biggest gets a second try before a smaller one stands in. */
+    private suspend fun downloadBest(versions: List<MmcsFile>, guid: String, name: String): File {
+        val file = attachmentFile(guid, name)
+        val part = File(file.path + ".part")
+        var last: Exception? = null
+        for ((i, v) in (versions.take(1) + versions).withIndex()) {
+            try {
+                downloadMmcsFile(live(), v, part.path, noProgress)
+                check(part.renameTo(file)) { "couldn't move the download into place" }
+                if (i > 1) log("attachment: the full version failed (${last?.message}); saved a smaller one")
+                return file
+            } catch (e: CancellationException) {
+                part.delete()
+                throw e
+            } catch (e: Exception) {
+                part.delete()
+                last = e
+            }
+        }
+        throw last ?: IllegalStateException("no version to download")
+    }
+
+    private fun mmcsJson(m: MmcsFile): JSONObject = JSONObject()
+        .put("signature", Base64.getEncoder().encodeToString(m.signature)).put("object", m.`object`).put("url", m.url)
+        .put("key", Base64.getEncoder().encodeToString(m.key)).put("size", m.size.toLong())
+
+    /** POST /attachment/fetch {guid,name,mmcs}: a file saveAttachment left for later. */
+    suspend fun fetchAttachment(b: JSONObject): JSONObject {
+        val guid = b.getString("guid")
+        require(Regex("^[A-Za-z0-9_-]{1,80}$").matches(guid)) { "bad attachment guid" }
+        val refs = b.getJSONArray("mmcs")
+        val versions = (0 until refs.length()).map { refs.getJSONObject(it) }.map {
+            MmcsFile(Base64.getDecoder().decode(it.getString("signature")), it.getString("object"), it.getString("url"),
+                Base64.getDecoder().decode(it.getString("key")), it.getLong("size").toULong())
+        }.sortedByDescending { it.size }
+        val file = downloadBest(versions, guid, File(b.optString("name").ifBlank { "attachment" }).name)
+        return JSONObject().put("path", file.path).put("size", file.length())
     }
 
     private val noProgress = object : AttachmentProgressCallback {
@@ -1032,6 +1088,7 @@ fun serve(engine: Engine, cfg: Config): HttpServer {
     route("/icloud/devices", "GET") { engine.history.devices() }
     route("/icloud/join", "POST") { engine.history.join(it.optInt("device", -1), it.optString("passcode")) }
     route("/icloud/import", "POST") { engine.history.start(if (it.has("days")) it.getInt("days") else null) }
+    route("/attachment/fetch", "POST") { engine.fetchAttachment(it) }
     route("/icloud/attachment", "POST") { engine.history.attachment(it) }
     server.start()
     return server

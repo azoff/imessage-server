@@ -54,6 +54,15 @@ function fakeEngine() {
           fs.writeFileSync(path.join(dir, json.name), `cloud:${json.record}`);
           return reply({ path: path.join(dir, json.name), size: 6 + json.record.length });
         }
+        case "/attachment/fetch": {
+          if (json.mmcs[0].url === "broken") return reply({ error: "gone" }, 500);
+          const dir = path.join(tmp, "att", json.guid);
+          fs.mkdirSync(dir, { recursive: true });
+          return void setTimeout(() => {
+            fs.writeFileSync(path.join(dir, json.name), "full video");
+            reply({ path: path.join(dir, json.name), size: 10 });
+          }, 150);
+        }
         case "/icloud/join": return json.passcode === "123456" ? reply({ joined: true }) : reply({ error: "Apple did not accept that passcode" }, 400);
         default: return reply({ ok: true });
       }
@@ -601,6 +610,28 @@ test("history import: stored quietly, idempotent, attachments fetched on first d
   assert.equal(engineCalls.filter((c) => c.path === "/icloud/attachment").length, 1);
   await get("/api/v1/attachment/at_0_HIST/download"); // now on disk: no second fetch
   assert.equal(engineCalls.filter((c) => c.path === "/icloud/attachment").length, 1);
+});
+
+test("a file the engine left for later is fetched once, after its message", async () => {
+  const fetches = (guid) => engineCalls.filter((c) => c.path === "/attachment/fetch" && c.body.guid === guid);
+  const send = (guid, att, url) => event({ type: "message", guid, sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "",
+    attachments: [{ guid: att, name: "IMG_9.MOV", mime: "video/quicktime", size: 20971519, path: null, mmcs: [{ url, size: 20971519 }] }] });
+  assert.equal((await send("IN-BIG", "ATT-BIG", "big")).status, 200);
+  const m = await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-BIG");
+  assert.equal(m.data.attachments[0].totalBytes, 20971519);
+  assert.equal(m.data.attachments[0].mmcs, undefined, "keys stay on the server");
+  const dl = await get("/api/v1/attachment/ATT-BIG/download"); // joins the fetch already running
+  assert.equal(await dl.text(), "full video");
+  assert.equal(dl.headers.get("content-type"), "video/quicktime");
+  assert.equal((await (await get("/api/v1/attachment/ATT-BIG")).json()).data.totalBytes, 10);
+  await get("/api/v1/attachment/ATT-BIG/download");
+  assert.equal(fetches("ATT-BIG").length, 1);
+
+  await send("IN-GONE", "ATT-GONE", "broken"); // a failed one is tried again when opened
+  await waitFor((e) => e.name === "new-message" && e.data.guid === "IN-GONE");
+  assert.ok((await get("/api/v1/attachment/ATT-GONE/download")).status >= 500);
+  assert.ok((await get("/api/v1/attachment/ATT-GONE/download")).status >= 500);
+  assert.ok(fetches("ATT-GONE").length >= 2);
 });
 
 test("history: a group stays a group, even with one other member, and a group id is never an address", async () => {

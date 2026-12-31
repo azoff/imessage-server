@@ -90,7 +90,7 @@ All under `/api/v1` unless noted.
 | --- | --- | --- |
 | GET | `/attachment/count` | |
 | GET | `/attachment/:guid` | metadata |
-| GET | `/attachment/:guid/download` | the file. HEIC photos go as-is to clients that read HEIC; clients that can't (header `X-Compatibility-Heic: 1`, or a browser other than Safari; `0` forces HEIC) get them as JPEG (PNG if see-through), converted on first request and kept, and see them listed as `image/jpeg` everywhere. `?original=true` always gets the HEIC. Voice messages (Opus in CAF, which only Apple plays) are listed and downloaded as AAC `.m4a` (`audio/mp4`) for every client, converted on first request and kept; `?original=true` gets the CAF |
+| GET | `/attachment/:guid/download` | the file, in the full version the sender's iPhone uploaded (messages also carry a small preview, used only if the full one can't be fetched). Big files (over 10 MB, mostly videos) are fetched right after their message arrives; a download asked for before that is done waits for it. HEIC photos go as-is to clients that read HEIC; clients that can't (header `X-Compatibility-Heic: 1`, or a browser other than Safari; `0` forces HEIC) get them as JPEG (PNG if see-through), converted on first request and kept, and see them listed as `image/jpeg` everywhere. `?original=true` always gets the HEIC. Voice messages (Opus in CAF, which only Apple plays) are listed and downloaded as AAC `.m4a` (`audio/mp4`) for every client, converted on first request and kept; `?original=true` gets the CAF |
 
 ### Handles
 

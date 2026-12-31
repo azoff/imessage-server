@@ -68,7 +68,8 @@ CREATE TABLE IF NOT EXISTS attachment (
   total_bytes   INTEGER NOT NULL DEFAULT 0,
   path          TEXT,                                -- under ATTACHMENTS_DIR; null until downloaded
   is_outgoing   INTEGER NOT NULL DEFAULT 0,
-  ck_record     TEXT                                 -- Messages in iCloud record: fetched on first download
+  ck_record     TEXT,                                -- Messages in iCloud record: fetched on first download
+  mmcs          TEXT                                 -- JSON: Apple's references to the file's versions, for a fetch after the message
 );
 CREATE INDEX IF NOT EXISTS attachment_message ON attachment(message_rowid);
 CREATE TABLE IF NOT EXISTS contact (               -- uploaded by the phone app, read by desktop clients
@@ -126,6 +127,7 @@ export function openDb(path) {
   // Columns added after 0.1.0.
   const cols = new Set(db.prepare("PRAGMA table_info(attachment)").all().map((c) => c.name));
   if (!cols.has("ck_record")) db.exec("ALTER TABLE attachment ADD COLUMN ck_record TEXT");
+  if (!cols.has("mmcs")) db.exec("ALTER TABLE attachment ADD COLUMN mmcs TEXT");
   // 0.4.4 stored a second copy of each contact when the app uploaded its address book again.
   db.exec(`DELETE FROM contact WHERE external_id IS NULL AND id NOT IN (SELECT MIN(id) FROM contact WHERE external_id IS NULL
     GROUP BY COALESCE(first_name,''), COALESCE(last_name,''), COALESCE(display_name,''), phones, emails)`);

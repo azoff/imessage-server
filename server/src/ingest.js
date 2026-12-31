@@ -17,11 +17,12 @@ import { normalizeAddress, NOTICE_NAME, STYLE_GROUP } from "./model.js";
 const TAPBACKS = new Set(["love", "like", "dislike", "laugh", "emphasize", "question"]);
 
 export class Ingest {
-  constructor({ db, model, io, attachmentsDir, onState, typingTimeoutMs = 60_000 }) {
+  constructor({ db, model, io, attachmentsDir, files, onState, typingTimeoutMs = 60_000 }) {
     this.db = db;
     this.model = model;
     this.io = io;
     this.attachmentsDir = attachmentsDir;
+    this.files = files; // files.js: fetches what the engine left for after the message
     this.onState = onState;
     this.lastRenameAt = new Map(); // chat rowid -> newest imported rename's time, this process
     this.typingTimeoutMs = typingTimeoutMs;
@@ -34,8 +35,8 @@ export class Ingest {
         VALUES (@guid, @chat, @handle, @fromMe, @text, @subject, @effect, @ts, @now,
          @assocGuid, @assocType, @assocEmoji, @threadGuid, @threadPart, @itemType, @groupAction, @groupTitle, @delivered, @read, @imported)
         ON CONFLICT(guid) DO NOTHING`),
-      insAtt: db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`),
+      insAtt: db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing, mmcs)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`),
       stageCloudAtt: db.prepare(`INSERT INTO cloud_attachment (guid, ck_record, name, mime_type, uti, total_bytes, is_outgoing)
         VALUES (@guid, @record, @name, @mime, @uti, @size, @outgoing)
         ON CONFLICT(guid) DO UPDATE SET ck_record = excluded.ck_record`),
@@ -106,10 +107,11 @@ export class Ingest {
     const m = this.model.q.msgByGuid.get(ev.guid);
     for (const a of ev.attachments ?? []) {
       this.q.insAtt.run(a.guid, m.rowid, a.name || "attachment", a.mime || null, a.uti || null, a.size || 0, a.path || null,
-        m.is_from_me);
+        m.is_from_me, a.mmcs ? JSON.stringify(a.mmcs) : null);
     }
     if (!m.is_from_me) this.setTyping(chat.guid, ev.sender, false, true);
     this.emitMessage("new-message", ev.guid);
+    for (const a of ev.attachments ?? []) if (!a.path && a.mmcs) this.files?.prefetch(a.guid);
   }
 
   /** A status notice from another service on this host: an incoming message in a local-only chat. */

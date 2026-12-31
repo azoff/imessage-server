@@ -24,7 +24,7 @@ const splitWith = (w) => (Array.isArray(w) ? w : String(w ?? "").split(","))
 const int = (v, d) => (v === undefined || v === null || v === "" || Number.isNaN(Number(v)) ? d : Number(v));
 const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
-export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir, info, readReceipts = false }) {
+export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachmentsDir, info, readReceipts = false }) {
   const r = express.Router();
   const upload = multer({ dest: path.join(attachmentsDir, "incoming-uploads"), limits: { fileSize: 100 * 1024 * 1024 } });
   const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
@@ -445,13 +445,7 @@ export function buildApi({ db, model, engine, scheduler, io, fcm, attachmentsDir
     ok(res, model.attachmentJson(a));
   });
   r.get("/attachment/:guid/download", wrap(async (req, res) => {
-    let a = db.prepare("SELECT * FROM attachment WHERE guid = ?").get(req.params.guid);
-    // Imported history: the file stays in iCloud until someone opens it.
-    if (a && !a.path && a.ck_record) {
-      const got = await engine.call("POST", "/icloud/attachment", { record: a.ck_record, guid: a.guid, name: a.transfer_name }, 600_000);
-      db.prepare("UPDATE attachment SET path = ?, total_bytes = ? WHERE rowid = ?").run(got.path, got.size || a.total_bytes, a.rowid);
-      a = db.prepare("SELECT * FROM attachment WHERE rowid = ?").get(a.rowid);
-    }
+    const a = await files.ready(req.params.guid);
     if (!a || !a.path) return fail(res, 404, "Attachment does not exist!", "Not Found");
     const resolved = path.resolve(a.path);
     if (!resolved.startsWith(path.resolve(attachmentsDir) + path.sep) || !fs.existsSync(resolved)) {
