@@ -504,6 +504,17 @@ test("relay pushes the engine couldn't read: a possible FaceTime call, or Find M
   await event({ type: "facetime-unreadable", kind: "findmy", at: Date.now(), count: 4, error: "x" });
   const fm = await waitFor((e) => e.name === "new-message" && /^Find My:/.test(e.data.text ?? ""));
   assert.match(fm.data.text, /viewing your location live/);
+  // again the same day: nothing more; a day later: one more
+  const { default: Database } = await import("better-sqlite3");
+  const db = new Database(path.join(tmp, "data", "imessage.db"));
+  const told = () => db.prepare("SELECT count(*) FROM message WHERE text LIKE 'Find My:%'").pluck().get();
+  const again = () => event({ type: "facetime-unreadable", kind: "findmy", at: Date.now(), count: 2, error: "x" });
+  await again();
+  assert.equal(told(), 1);
+  db.prepare("UPDATE server_setting SET value = ? WHERE key = 'find_my_notice_at'").run(String(Date.now() - 25 * 3600_000));
+  await again();
+  assert.equal(told(), 2);
+  db.close();
 });
 
 test("attachments download only from the attachments dir", async () => {

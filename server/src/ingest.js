@@ -329,11 +329,14 @@ export class Ingest {
 
   /**
    * A relay push the engine couldn't read. With Find My pushes beside it: someone is watching this
-   * device's location live (Apple sends the request as our own account, so it doesn't say who).
+   * device's location live (Apple sends the request as our own account, so it doesn't say who). Said once a day at most.
    * Otherwise it may have been a FaceTime call that didn't ring: name who messaged just before.
    */
   facetimeUnreadable(ev) {
     if (ev.kind === "findmy") {
+      const last = Number(this.model.q.getSetting.get("find_my_notice_at")) || 0;
+      if (Date.now() - last < 24 * 3600_000) return;
+      this.model.q.putSetting.run("find_my_notice_at", String(Date.now()));
       return this.notice("Find My: someone is viewing your location live. Apple sends the request as your own account, so it doesn't say who.");
     }
     const name = (address) => {
