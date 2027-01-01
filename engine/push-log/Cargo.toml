@@ -1,5 +1,5 @@
 [package]
-name = "quickrelay-log"
+name = "push-log"
 version = "0.1.0"
 edition = "2021"
 publish = false
@@ -7,8 +7,9 @@ publish = false
 [lib]
 crate-type = ["cdylib"]
 
-# The backend's own versions: the hook reads its plist values in place, so their layout must match.
+# plist and indexmap are the backend's own versions: the hook reads its values in place, so their layout must match.
 [dependencies]
 plist = "=1.7.0"
 indexmap = "=2.14.0"
+base64 = "0.22"
 libc = "0.2"

@@ -92,9 +92,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "quickrelay-log"
+name = "push-log"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "indexmap",
  "libc",
  "plist",
