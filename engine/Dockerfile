@@ -42,9 +42,15 @@ COPY src/ /src/
 RUN /opt/kotlinc/bin/kotlinc -jvm-target 21 -no-stdlib -Werror \
       -cp "$(ls /ob/lib/*.jar | tr '\n' ':')" $(find /src -name '*.kt') -d /engine.jar
 
+# An optional diagnostic (QUICKRELAY_LOG). The compiler must be the one the backend was built with.
+FROM rust:1.95.0-bookworm AS quickrelay-log
+COPY quickrelay-log/ /src/
+RUN cargo build --release --locked --manifest-path /src/Cargo.toml
+
 FROM eclipse-temurin:21-jre-noble@sha256:d8c4be3c3bfbb003cf84ce7ad32dd73533cee8f21bd8a0a1f9a38eaddcdfd443
 COPY --from=ob /ob /opt/openbubbles
 COPY --from=build /engine.jar /opt/openbubbles/engine.jar
+COPY --from=quickrelay-log /src/target/release/libquickrelay_log.so /opt/openbubbles/lib/
 COPY launch.sh /usr/local/bin/imessage-engine
 RUN chmod 755 /usr/local/bin/imessage-engine
 USER 1000:1000

@@ -204,6 +204,7 @@ class Engine(private val cfg: Config) {
             cfg.dataDir.mkdirs()
             scope.launch { connection.watch() }
             doFirstTimeInit(path)
+            installQuickRelayLog(cfg.dataDir, ::log)
             setupSoftwareKeystore(path)
             pipeline = EventPipeline(File(cfg.dataDir, "journal").path)
             pipeline.setReceiver(object : MessageReceiver {
