@@ -1,7 +1,7 @@
 # API
 
 imessage-server speaks the [BlueBubbles server](https://bluebubbles.app) API,
-the subset the BlueBubbles Android app (2.1.x) uses, so that app works against
+the subset the BlueBubbles Android app (2.2.x) uses, so that app works against
 it unchanged. Any other client can use the same REST and socket.io surface.
 
 ## Auth
@@ -68,16 +68,19 @@ All under `/api/v1` unless noted.
 | POST | `/chat/new` | `{ addresses: [...], message }`: start a chat (and send the first message) |
 | POST | `/chat/:guid/read`, `/chat/:guid/unread` | tells the other clients (`chat-read-status-changed`); `/read` sends a read receipt only with `READ_RECEIPTS=1` |
 | POST / DELETE | `/chat/:guid/typing` | start / stop our typing indicator |
+| GET | `/chat/:guid/share/contact/status` | always `false`: there is no name and photo to share |
 
 ### Messages
 
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/message/count`, `/message/count/updated`, `/message/count/me` | `?after&before` |
-| POST | `/message/query` | `{ chatGuid?, after?, before?, where?, limit?, offset?, sort? }`. `where` takes the app's shapes only: `message.ROWID` compared to a value (its incremental sync), `message.guid IN (...)`, and its search: `message.text LIKE :term` (case-insensitive in any script), `message.associated_message_guid IS NULL`, `chat.guid = :guid`, `handle.id = :addr` and `message.is_from_me = :isFromMe`; others are ignored. `after` and `before` compare the send time (`dateCreated`, ms), as BlueBubbles Server does, so imported history never shows up in a catch-up. Each message includes `chats` |
+| POST | `/message/query` | `{ chatGuid?, after?, before?, where?, limit?, offset?, sort? }`. `where` takes the app's shapes only: `message.ROWID` compared to a value (its incremental sync), `message.guid IN (...)`, and its search: `message.text LIKE :term` (case-insensitive in any script), `message.associated_message_guid IS NULL`, `chat.guid = :guid`, `handle.id = :addr` and `message.is_from_me = :isFromMe`; others are ignored. `after` and `before` compare the send time (`dateCreated`, ms), as BlueBubbles Server does, so imported history never shows up in a catch-up. `dateField` compares another date: `updated` (delivered or read), `edited` or `retracted`. Each message includes `chats` |
 | GET | `/message/:guid` | |
 | POST | `/message/text` | `{ chatGuid, message, tempGuid?, subject?, effectId?, selectedMessageGuid?, partIndex? }`. The echo carries `tempGuid` |
 | POST | `/message/attachment` | multipart: `attachment` file, `chatGuid`, `tempGuid`, `name`, and optionally `subject`, `effectId`, `selectedMessageGuid`, `partIndex` |
+| POST | `/message/attachment/chunk` | the same for a big file, in slices of up to 100 MB: multipart `chunk` file, `attachmentGuid` (any id, the same for every slice; also the `tempGuid`), `chunkIndex`, `totalChunks` (up to 100) and the fields above. The slice with `isComplete=true` sends the message and returns it. A resent slice replaces the first |
+| POST | `/message/multipart` | `{ chatGuid, parts, tempGuid?, subject?, effectId?, selectedMessageGuid?, partIndex? }`: formatted text, mentions, or several files as one message. A part is `{ partIndex, text, mention?: address, textFormatting?: [{ start, length, styles?: [bold, italic, underline, strikethrough], effect? }] }` or `{ partIndex, attachment: path, name? }`, its path from `/attachment/upload`. `effect` is big, small, shake, nod, explode, ripple, bloom or jitter, and wins over styles. Offsets are UTF-16. Parts of one bubble share a `partIndex` |
 | POST | `/message/react` | `{ chatGuid, selectedMessageGuid, selectedMessageText?, reaction, partIndex?, emoji? }`. `reaction` is love, like, dislike, laugh, emphasize or question (prefix `-` to remove); an emoji tapback is `reaction: "emoji"` plus `emoji` |
 | POST | `/message/:guid/edit` | `{ editedMessage, partIndex? }` |
 | POST | `/message/:guid/unsend` | `{ partIndex? }` |
@@ -89,6 +92,7 @@ All under `/api/v1` unless noted.
 | Method | Path | Notes |
 | --- | --- | --- |
 | GET | `/attachment/count` | |
+| POST | `/attachment/upload` | multipart `attachment`: kept for a `/message/multipart` within a day. `data.path` names it there, once |
 | GET | `/attachment/:guid` | metadata |
 | GET | `/attachment/:guid/download` | the file, in the full version the sender's iPhone uploaded (messages also carry a small preview, used only if the full one can't be fetched). Big files (over 10 MB, mostly videos) are fetched right after their message arrives; a download asked for before that is done waits for it. HEIC photos go as-is to clients that read HEIC; clients that can't (header `X-Compatibility-Heic: 1`, or a browser other than Safari; `0` forces HEIC) get them as JPEG (PNG if see-through), converted on first request and kept, and see them listed as `image/jpeg` everywhere. `?original=true` always gets the HEIC. Voice messages (Opus in CAF, which only Apple plays) are listed and downloaded as AAC `.m4a` (`audio/mp4`) for every client, converted on first request and kept; `?original=true` gets the CAF |
 
@@ -131,6 +135,16 @@ none, read it back.
 | POST | `/facetime/answer/:uuid` | `data.link`: a join link for the ringing call; the browser's request to join is approved automatically |
 | POST | `/facetime/leave/:uuid`, `/facetime/decline/:uuid` | |
 | POST | `/api/v2/facetime/call` | `{ addresses: [address], video? }` → `{ link: { url }, call: { call_uuid, status, is_video, address } }` |
+
+### Mac-only features
+
+The app asks any v2 server about these. They answer that there are none.
+
+| Method | Path | Notes |
+| --- | --- | --- |
+| GET | `/api/v2/server/subscription` | `tier: null` |
+| GET | `/api/v2/sticker`, `/api/v2/genmoji/library` | empty lists, with a `reason` in `metadata` |
+| GET | `/api/v2/genmoji/status` | `available: false` |
 
 ### Find My
 
@@ -198,6 +212,13 @@ Participant changes in a group arrive as a `new-message` with `itemType: 1`.
 ```
 
 Tapbacks are messages whose `associatedMessageGuid` is `p:<part>/<target guid>`
-and whose `associatedMessageType` is the reaction (a `-` prefix removes it). Emoji tapbacks, which the released apps can't name, arrive as plain messages reading "Reacted 🔥 to “…”", as Apple sends them to devices without emoji tapbacks.
+and whose `associatedMessageType` is the reaction (a `-` prefix removes it). An emoji
+tapback has Messages' own type, `2006` (`3006` removes it), and the emoji in
+`associatedMessageEmoji`. Clients that can't read HEIC (the desktop apps) can't name
+those either, so they get a plain message reading "Reacted 🔥 to “…”".
+
+`attributedBody` is null for plain messages. With formatting, mentions or several
+files sent as one, it's `[{ string, runs: [{ range: [start, length], attributes }] }]`
+with Messages' attribute names.
 An unsend sets `dateEdited` and lists the part in
 `messageSummaryInfo[0].retractedParts`.

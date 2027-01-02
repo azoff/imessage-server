@@ -12,6 +12,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
+import { bodyOf, isFormatted } from "./rich.js";
 import { normalizeAddress, NOTICE_NAME, STYLE_GROUP } from "./model.js";
 
 const TAPBACKS = new Set(["love", "like", "dislike", "laugh", "emphasize", "question"]);
@@ -31,9 +32,9 @@ export class Ingest {
       insMsg: db.prepare(`INSERT INTO message
         (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
          associated_guid, associated_type, associated_emoji, thread_guid, thread_part, item_type, group_action, group_title,
-         date_delivered, date_read, imported)
+         date_delivered, date_read, imported, body)
         VALUES (@guid, @chat, @handle, @fromMe, @text, @subject, @effect, @ts, @now,
-         @assocGuid, @assocType, @assocEmoji, @threadGuid, @threadPart, @itemType, @groupAction, @groupTitle, @delivered, @read, @imported)
+         @assocGuid, @assocType, @assocEmoji, @threadGuid, @threadPart, @itemType, @groupAction, @groupTitle, @delivered, @read, @imported, @body)
         ON CONFLICT(guid) DO NOTHING`),
       insAtt: db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing, mmcs)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`),
@@ -47,8 +48,8 @@ export class Ingest {
       setDelivered: db.prepare("UPDATE message SET date_delivered = ?, error = 0, date_updated = ? WHERE guid = ? AND date_delivered IS NULL"),
       setReadUpTo: db.prepare(`UPDATE message SET date_read = ?, date_updated = ?
         WHERE chat_rowid = ? AND is_from_me = 1 AND date_read IS NULL AND date_created <= ?`),
-      setEdited: db.prepare("UPDATE message SET text = ?, date_edited = ?, summary_info = ?, date_updated = ? WHERE guid = ?"),
-      setRetracted: db.prepare("UPDATE message SET text = '', date_edited = ?, summary_info = ?, date_updated = ? WHERE guid = ?"),
+      setEdited: db.prepare("UPDATE message SET text = ?, body = ?, date_edited = ?, summary_info = ?, date_updated = ? WHERE guid = ?"),
+      setRetracted: db.prepare("UPDATE message SET text = '', body = NULL, date_edited = ?, summary_info = ?, date_updated = ? WHERE guid = ?"),
       setError: db.prepare("UPDATE message SET error = ?, date_updated = ? WHERE guid = ?"),
       setChatName: db.prepare("UPDATE chat SET display_name = ? WHERE rowid = ?"),
       setChatRead: db.prepare("UPDATE chat SET last_read_at = ? WHERE rowid = ?"),
@@ -95,10 +96,15 @@ export class Ingest {
       ts: ev.timestamp || now, now,
       assocGuid: null, assocType: null, assocEmoji: null,
       threadGuid: ev.replyGuid || null, threadPart: ev.replyGuid ? (ev.replyPart ?? "0:0:0") : null,
-      itemType: 0, groupAction: 0, groupTitle: null, delivered: fromMe ? null : now, read: null, imported: 0,
+      itemType: 0, groupAction: 0, groupTitle: null, delivered: fromMe ? null : now, read: null, imported: 0, body: this.body(ev),
       ...extra,
     });
     return { chat, inserted: info.changes > 0 };
+  }
+
+  /** attributedBody for a message with formatting or mentions; plain ones need none. */
+  body(ev) {
+    return isFormatted(ev.parts) ? JSON.stringify(bodyOf(ev.parts, (ev.attachments ?? []).map((a) => a.guid))) : null;
   }
 
   message(ev) {
@@ -184,7 +190,7 @@ export class Ingest {
     info.editedParts = [...new Set([...(info.editedParts ?? []), Number(part)])];
     info.editedContent = info.editedContent ?? {};
     info.editedContent[part] = [...(info.editedContent[part] ?? []), { text: { values: [{ text: m.text ?? "" }] }, date: m.date_edited ?? m.date_created }];
-    this.q.setEdited.run(ev.text ?? "", ev.timestamp || now, JSON.stringify([info]), now, ev.target);
+    this.q.setEdited.run(ev.text ?? "", this.body(ev), ev.timestamp || now, JSON.stringify([info]), now, ev.target);
     this.emitMessage("updated-message", ev.target);
   }
 

@@ -521,6 +521,50 @@ class Engine(private val cfg: Config) {
             }
         }.joinToString("")
 
+    /**
+     * The message as the server's segments (server/src/rich.js): one per run of text, with its formatting,
+     * effect or mention, and {attachment: index} for each file. Null for plain messages.
+     */
+    private fun segmentsOf(parts: List<IndexedMessagePart>): JSONArray? {
+        val formatted = parts.any { p ->
+            when (val part = p.part) {
+                is MessagePart.Mention -> true
+                is MessagePart.Text -> when (val f = part.v2) {
+                    is TextFormat.Effect -> true
+                    is TextFormat.Flags -> f.v1.bold || f.v1.italic || f.v1.underline || f.v1.strikethrough
+                }
+                else -> false
+            }
+        }
+        if (!formatted) return null
+        val out = JSONArray()
+        var next = 0L
+        var file = 0
+        var inText = false
+        for (p in parts) {
+            val isText = p.part is MessagePart.Text || p.part is MessagePart.Mention
+            if (inText && !isText) next++
+            inText = isText
+            val seg = JSONObject().put("part", p.idx?.toLong() ?: next)
+            when (val part = p.part) {
+                is MessagePart.Text -> {
+                    seg.put("text", part.v1)
+                    when (val f = part.v2) {
+                        is TextFormat.Effect -> seg.put("effect", f.v1.name.lowercase())
+                        is TextFormat.Flags -> seg.put("styles", JSONArray(listOfNotNull(
+                            "bold".takeIf { f.v1.bold }, "italic".takeIf { f.v1.italic },
+                            "underline".takeIf { f.v1.underline }, "strikethrough".takeIf { f.v1.strikethrough })))
+                    }
+                }
+                is MessagePart.Mention -> seg.put("text", part.v2).put("mention", part.v1)
+                is MessagePart.Attachment -> { seg.put("attachment", file++); next++ }
+                else -> continue
+            }
+            out.put(seg)
+        }
+        return out
+    }
+
     private suspend fun toEvent(inst: MessageInst): JSONObject? = when (val m = inst.message) {
         is PushChatMessage.Message -> {
             val n = m.v1
@@ -536,6 +580,7 @@ class Engine(private val cfg: Config) {
                 .put("replyGuid", n.replyGuid ?: JSONObject.NULL)
                 .put("replyPart", n.replyPart ?: JSONObject.NULL)
                 .put("attachments", atts)
+                .put("parts", segmentsOf(n.parts) ?: JSONObject.NULL)
         }
         is PushChatMessage.React -> when (val r = m.v2.reaction) {
             is ReactMessageType.React -> base("react", inst)
@@ -546,6 +591,7 @@ class Engine(private val cfg: Config) {
             else -> null
         }
         is PushChatMessage.Edit -> base("edit", inst).put("target", m.v1.tuuid).put("text", textOf(m.v1.newParts)).put("part", 0)
+            .put("parts", segmentsOf(m.v1.newParts) ?: JSONObject.NULL)
         is PushChatMessage.Unsend -> base("unsend", inst).put("target", m.v1.tuuid).put("part", 0)
         is PushChatMessage.Typing -> base("typing", inst).put("typing", m.v1)
         is PushChatMessage.Read -> base("read", inst)
@@ -649,10 +695,22 @@ class Engine(private val cfg: Config) {
         return inst
     }
 
+    private val plainText = TextFormat.Flags(TextFlags(false, false, false, false))
+
+    /** One of the server's text segments: a mention, or text with styles or an effect. */
+    private fun textPart(seg: JSONObject): MessagePart {
+        val text = seg.getString("text")
+        seg.optString("mention").ifBlank { null }?.let { return MessagePart.Mention(it, text) }
+        val effect = seg.optString("effect").ifBlank { null }?.let { name -> TextEffect.entries.firstOrNull { it.name.equals(name, true) } }
+        if (effect != null) return MessagePart.Text(text, TextFormat.Effect(effect))
+        val styles = seg.strings("styles")
+        return MessagePart.Text(text, TextFormat.Flags(
+            TextFlags("bold" in styles, "italic" in styles, "underline" in styles, "strikethrough" in styles)))
+    }
+
     suspend fun sendText(b: JSONObject): JSONObject {
         val s = live()
-        val parts = mutableListOf<IndexedMessagePart>()
-        var i = 0uL
+        val files = mutableListOf<MessagePart>()
         val atts = b.optJSONArray("attachments") ?: JSONArray()
         for (k in 0 until atts.length()) {
             val a = atts.getJSONObject(k)
@@ -660,11 +718,17 @@ class Engine(private val cfg: Config) {
             require(file.canonicalPath.startsWith(cfg.attachmentsDir.canonicalPath + File.separator)) { "attachment outside the attachments dir" }
             val mime = a.optString("mime").ifBlank { "application/octet-stream" }
             val uploaded = uploadMmcsAttachment(s, file.path, mime, utiFor(mime), a.optString("name").ifBlank { file.name }, noProgress)
-            parts += IndexedMessagePart(MessagePart.Attachment(uploaded), i++, null)
+            files += MessagePart.Attachment(uploaded)
         }
         val text = b.optString("text")
-        if (text.isNotEmpty() || parts.isEmpty()) {
-            parts += IndexedMessagePart(MessagePart.Text(text, TextFormat.Flags(TextFlags(false, false, false, false))), i, null)
+        val segments = b.optJSONArray("parts")
+        val parts = if (segments != null) {
+            (0 until segments.length()).map { segments.getJSONObject(it) }.map { seg ->
+                IndexedMessagePart(if (seg.has("attachment")) files[seg.getInt("attachment")] else textPart(seg), seg.getLong("part").toULong(), null)
+            }
+        } else {
+            (files + listOfNotNull(MessagePart.Text(text, plainText).takeIf { text.isNotEmpty() || files.isEmpty() }))
+                .mapIndexed { i, part -> IndexedMessagePart(part, i.toULong(), null) }
         }
         val normal = NormalMessage(parts, b.optString("effect").ifBlank { null }, b.optString("replyGuid").ifBlank { null },
             b.optString("replyPart").ifBlank { null }, MessageType.IMessage, b.optString("subject").ifBlank { null },
@@ -681,7 +745,7 @@ class Engine(private val cfg: Config) {
     }
 
     suspend fun edit(b: JSONObject): JSONObject {
-        val part = IndexedMessagePart(MessagePart.Text(b.optString("text"), TextFormat.Flags(TextFlags(false, false, false, false))),
+        val part = IndexedMessagePart(MessagePart.Text(b.optString("text"), plainText),
             b.optLong("part", 0).toULong(), null)
         val inst = send(b, PushChatMessage.Edit(EditMessage(b.getString("target"), b.optLong("part", 0).toULong(), listOf(part))))
         return JSONObject().put("guid", inst.id)

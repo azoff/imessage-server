@@ -52,6 +52,7 @@ CREATE TABLE IF NOT EXISTS message (
   group_action    INTEGER NOT NULL DEFAULT 0,
   group_title     TEXT,
   summary_info    TEXT,                              -- JSON messageSummaryInfo
+  body            TEXT,                              -- JSON attributedBody entry; null for plain messages
   error           INTEGER NOT NULL DEFAULT 0,
   imported        INTEGER NOT NULL DEFAULT 0         -- 1: from the iCloud history import
 );
@@ -134,6 +135,7 @@ export function openDb(path) {
   // Names belong to groups; a one-to-one chat that picked one up (0.3.x import) loses it.
   db.exec("UPDATE chat SET display_name = NULL WHERE style = 45 AND display_name IS NOT NULL");
   const mcols = new Set(db.prepare("PRAGMA table_info(message)").all().map((c) => c.name));
+  if (!mcols.has("body")) db.exec("ALTER TABLE message ADD COLUMN body TEXT"); // 0.9.6
   if (!mcols.has("imported")) {
     db.exec("ALTER TABLE message ADD COLUMN imported INTEGER NOT NULL DEFAULT 0");
     // 0.2.0 imported without marking: those rows were stored long after they were sent.

@@ -1,11 +1,13 @@
 // Chats, handles and messages in the shapes the BlueBubbles client parses
-// (database/io/{chat,message,handle,attachment}.dart, app 2.1.6).
+// (database/io/{chat,message,handle,attachment}.dart, app 2.2.0).
 import { createHash } from "node:crypto";
 import { isCaf, m4aName, M4A } from "./audio.js";
+import { OLD_CLIENT } from "./heic.js";
 
-// The released apps (2.1.x) name only the six classic tapbacks; any other type reads "<name> null …".
-// Emoji tapbacks go to them as Apple sends them to devices without emoji tapbacks: a text, "Reacted 🔥 to “…”".
-const EMOJI_TAPBACKS = new Set(["emoji", "-emoji"]);
+// Emoji tapbacks go out under Messages' own type ids, which the app draws since 2.2. Older ones read any but the six
+// classic types as "<name> null …": the desktop apps (heic.js) get a text instead, as Apple sends to devices
+// without emoji tapbacks: "Reacted 🔥 to “…”".
+const EMOJI_TAPBACKS = { emoji: "2006", "-emoji": "3006" };
 const quote = (s) => { const t = s.replace(/\ufffc/g, "").replace(/\s+/g, " ").trim(); return t && `“${t.length > 80 ? t.slice(0, 79) + "…" : t}”`; };
 
 /** tel:/mailto: URIs and loose numbers to E.164 / lowercased email. */
@@ -275,14 +277,17 @@ export class Model {
       hasAttachments: atts.length > 0,
       attachments: atts.map((a) => this.attachmentJson(a)),
       messageSummaryInfo: m.summary_info ? JSON.parse(m.summary_info) : null,
-      attributedBody: null,
+      attributedBody: m.body ? [JSON.parse(m.body)] : null,
       payloadData: null,
       error: m.error,
       wasDeliveredQuietly: false,
       didNotifyRecipient: false,
       hasDdResults: false,
     };
-    if (EMOJI_TAPBACKS.has(m.associated_type)) Object.assign(json, this.emojiTapbackText(m));
+    if (Object.hasOwn(EMOJI_TAPBACKS, m.associated_type ?? "")) {
+      json.associatedMessageType = EMOJI_TAPBACKS[m.associated_type];
+      json[OLD_CLIENT] = this.emojiTapbackText(m);
+    }
     if (withHandle) json.handle = this.handleJson(handle);
     if (withChats) json.chats = [this.chatJson(this.q.chatById.get(m.chat_rowid), { withParticipants: true })];
     if (tempGuid) json.tempGuid = tempGuid;

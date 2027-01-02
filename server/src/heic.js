@@ -23,6 +23,9 @@ export function needsJpeg(headers = {}) {
   return /Mozilla/.test(ua) && !(/Safari/.test(ua) && !/Chrome|Chromium|CriOS|Edg|Firefox|FxiOS|Android/.test(ua));
 }
 
+/** On a message: the fields to swap in for the desktop apps, which don't know something in it. Never in the JSON. */
+export const OLD_CLIENT = Symbol("old client");
+
 /** API data as a JPEG-only client should see it: HEIC attachments listed as JPEG. Unchanged objects are shared. */
 export function forClient(data, jpeg) {
   if (!jpeg || data === null || typeof data !== "object") return data;
@@ -34,7 +37,7 @@ export function forClient(data, jpeg) {
   if (isHeic(data.mimeType) && "transferName" in data) {
     return { ...data, mimeType: "image/jpeg", transferName: jpegName(data.transferName), uti: "public.jpeg" };
   }
-  let out = data;
+  let out = data[OLD_CLIENT] ? { ...data, ...data[OLD_CLIENT], [OLD_CLIENT]: undefined } : data;
   for (const [k, v] of Object.entries(data)) {
     const w = forClient(v, true);
     if (w !== v) { if (out === data) out = { ...data }; out[k] = w; }

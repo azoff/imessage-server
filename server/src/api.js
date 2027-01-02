@@ -1,16 +1,17 @@
-// The BlueBubbles Server REST API (/api/v1, plus /api/v2/facetime/call), as the
-// BlueBubbles Android client 2.1.6 calls it (lib/services/network/api/*.dart).
+// The BlueBubbles Server REST API (/api/v1, plus the parts of /api/v2 we have), as the
+// BlueBubbles Android client 2.2.0 calls it (lib/services/network/api/*.dart).
 // Every route needs the password (?guid= or ?password=). Features this server
 // does not have answer 404/501 with BlueBubbles' error shape, and the client
 // carries on without them.
 import express from "express";
 import multer from "multer";
-import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { EngineError } from "./engine.js";
 import { normalizeAddress, toUri, STYLE_GROUP } from "./model.js";
 import { displayFile, forClient, isHeic, jpegName, needsJpeg } from "./heic.js";
+import { PartsError, bodyOf, isFormatted, segmentsOf, textOf } from "./rich.js";
+import { Uploads } from "./uploads.js";
 import { isCaf, m4aName, playableFile } from "./audio.js";
 
 // Clients that can't read HEIC see those photos listed as JPEG (heic.js)
@@ -26,6 +27,7 @@ const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
 
 export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachmentsDir, info, readReceipts = false }) {
   const r = express.Router();
+  const uploads = new Uploads(attachmentsDir);
   const upload = multer({ dest: path.join(attachmentsDir, "incoming-uploads"), limits: { fileSize: 100 * 1024 * 1024 } });
   const wrap = (fn) => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -134,6 +136,9 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
     const { rows, metadata } = queryMessages({ ...req.query, chatGuid: chat.guid });
     ok(res, rows.map((m) => model.messageJson(m, { withChats: false })), { metadata });
   });
+
+  // Whether Messages would offer to share our name and photo: we have no profile to share.
+  r.get("/chat/:guid/share/contact/status", (req, res) => { if (chatOr404(res, req.params.guid)) ok(res, false); });
 
   r.post("/chat/new", wrap(async (req, res) => {
     const addresses = (req.body.addresses ?? []).map(normalizeAddress).filter(Boolean);
@@ -255,6 +260,13 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
     return { clause: `${column} ${op} ?`, args: [column === "m.rowid" ? int(value, 0) : String(value)] };
   }
 
+  const DATE_FIELDS = {
+    created: { columns: ["m.date_created"] },
+    updated: { columns: ["m.date_delivered", "m.date_read"], only: "1" },
+    edited: { columns: ["m.date_edited"], only: "COALESCE(m.summary_info, '') NOT LIKE '%\"retractedParts\"%'" },
+    retracted: { columns: ["m.date_edited"], only: "m.summary_info LIKE '%\"retractedParts\"%'" },
+  };
+
   function queryMessages(p) {
     const where = [];
     const args = [];
@@ -265,13 +277,14 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
     // `after`/`before` are ms and compare the send time (dateCreated), as BlueBubbles Server does.
     // Catch-up clients (KB, the app's incremental sync) ask "after my last message"; imported
     // history keeps its original send times, so an import never floods them.
-    if (p.after !== undefined && p.after !== null && p.after !== "") {
-      where.push("m.date_created > ?");
-      args.push(int(p.after, 0));
-    }
-    if (p.before !== undefined && p.before !== null && p.before !== "") {
-      where.push("m.date_created < ?");
-      args.push(int(p.before, 0));
+    // `dateField` (the 2.2 app's catch-up) asks for receipts, edits or unsends in that window instead.
+    const dates = DATE_FIELDS[p.dateField] ?? DATE_FIELDS.created;
+    const given = (v) => v !== undefined && v !== null && v !== "";
+    if (dates.only) where.push(dates.only);
+    if (dates.only || given(p.after) || given(p.before)) {
+      const range = (c) => [`${c} > 0`, given(p.after) && `${c} > ?`, given(p.before) && `${c} < ?`].filter(Boolean).join(" AND ");
+      where.push(`(${dates.columns.map((c) => `(${range(c)})`).join(" OR ")})`);
+      for (const _ of dates.columns) for (const v of [p.after, p.before]) if (given(v)) args.push(int(v, 0));
     }
     for (const w of Array.isArray(p.where) ? p.where : []) {
       const sql = whereStatement(w);
@@ -326,7 +339,7 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
   });
 
   /** Sends through the engine, records the outgoing row, echoes it to every client. */
-  async function sendText({ chat, text, subject, effect, replyGuid, replyPart, attachments = [], tempGuid, voice = false }) {
+  async function sendText({ chat, text, subject, effect, replyGuid, replyPart, attachments = [], tempGuid, voice = false, segments = null }) {
     if (chat.identifier === model.noticeAddress) throw new EngineError(400, "This chat only receives notices from the server");
     const target = model.sendTarget(chat);
     let reply = null;
@@ -334,17 +347,18 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
       const orig = model.q.msgByGuid.get(replyGuid);
       reply = { guid: replyGuid, part: `${replyPart ?? 0}:0:${(orig?.text ?? "").length}` };
     }
-    const sent = await engine.post("/send", {
+    const body = segments && (isFormatted(segments) || segments.length > 1) ? bodyOf(segments, attachments.map((a) => a.guid)) : null;
+    const sent = await engine.call("POST", "/send", {
       ...target, text: text ?? "", subject: subject || null, effect: effect || null,
       replyGuid: reply?.guid ?? null, replyPart: reply?.part ?? null,
       attachments: attachments.map((a) => ({ path: a.path, name: a.name, mime: a.mime })),
-      voice: !!voice,
-    });
+      voice: !!voice, ...(body && { parts: segments }),
+    }, attachments.length ? 300_000 : undefined); // big files take a while to reach Apple
     const now = Date.now();
     db.prepare(`INSERT INTO message (guid, chat_rowid, handle_rowid, is_from_me, text, subject, effect, date_created, date_updated,
-      thread_guid, thread_part) VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`)
+      thread_guid, thread_part, body) VALUES (?, ?, NULL, 1, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(guid) DO NOTHING`)
       .run(sent.guid, chat.rowid, text ?? "", subject || null, effect || null, sent.timestamp || now, now,
-        reply?.guid ?? null, reply?.part ?? null);
+        reply?.guid ?? null, reply?.part ?? null, body && JSON.stringify(body));
     const m = model.q.msgByGuid.get(sent.guid);
     for (const a of attachments) {
       db.prepare(`INSERT INTO attachment (guid, message_rowid, transfer_name, mime_type, uti, total_bytes, path, is_outgoing)
@@ -371,17 +385,48 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
     const chat = chatOr404(res, b.chatGuid);
     if (!chat) return;
     if (!req.file) return fail(res, 400, "No attachment provided!", "Validation Error");
-    const guid = randomUUID().toUpperCase();
-    const name = path.basename(b.name || req.file.originalname || "attachment");
-    const dir = path.join(attachmentsDir, guid);
-    fs.mkdirSync(dir, { recursive: true });
-    const dest = path.join(dir, name);
-    fs.renameSync(req.file.path, dest);
-    const att = { guid, name, mime: req.file.mimetype || "application/octet-stream", size: req.file.size, path: dest };
-    // isAudioMessage: a recording, shown as a voice message bubble (multipart fields arrive as strings)
-    const voice = b.isAudioMessage === true || b.isAudioMessage === "true";
-    ok(res, await sendText({ chat, text: "", subject: b.subject, effect: b.effectId, replyGuid: b.selectedMessageGuid, voice,
-      replyPart: b.partIndex, attachments: [att], tempGuid: b.tempGuid }));
+    const att = uploads.attach(req.file.path, b.name || req.file.originalname, req.file.mimetype);
+    ok(res, await sendFile(chat, att, b, b.tempGuid));
+  }));
+  // isAudioMessage: a recording, shown as a voice message bubble (multipart fields arrive as strings)
+  const sendFile = (chat, att, b, tempGuid) => sendText({ chat, text: "", subject: b.subject, effect: b.effectId,
+    replyGuid: b.selectedMessageGuid, voice: String(b.isAudioMessage) === "true", replyPart: b.partIndex, attachments: [att], tempGuid });
+
+  // A file over 20 MB comes in slices (the 2.2 app); the last one sends the message.
+  r.post("/message/attachment/chunk", upload.single("chunk"), wrap(async (req, res) => {
+    const b = req.body ?? {};
+    const drop = () => req.file && fs.rmSync(req.file.path, { force: true });
+    if (!model.q.chatByGuid.get(b.chatGuid ?? "")) drop();
+    const chat = chatOr404(res, b.chatGuid);
+    if (!chat) return;
+    const total = int(b.totalChunks, 0), index = int(b.chunkIndex, -1);
+    if (!req.file || !b.attachmentGuid || !uploads.addSlice(b.attachmentGuid, index, total, req.file.path)) {
+      drop();
+      return fail(res, 400, "Not a usable slice of an attachment", "Validation Error");
+    }
+    if (String(b.isComplete) !== "true") return ok(res, { chunkIndex: index, totalChunks: total });
+    const whole = await uploads.join(b.attachmentGuid, total);
+    if (!whole) return fail(res, 400, "Some slices of the attachment are missing; send it again", "Validation Error");
+    ok(res, await sendFile(chat, uploads.attach(whole, b.name, null), b, b.attachmentGuid));
+  }));
+
+  // Formatted text, mentions, and several files as one message.
+  r.post("/message/multipart", wrap(async (req, res) => {
+    const b = req.body ?? {};
+    const chat = chatOr404(res, b.chatGuid);
+    if (!chat) return;
+    let parsed, found;
+    try {
+      parsed = segmentsOf(b.parts);
+      found = parsed.files.map((f) => uploads.staged(f.path));
+      if (found.some((f) => !f) || new Set(found.map((f) => f.file)).size < found.length) throw new PartsError("an attachment wasn't uploaded; send it again");
+    } catch (e) {
+      if (e instanceof PartsError) return fail(res, 400, e.message, "Validation Error");
+      throw e;
+    }
+    const attachments = found.map((f, i) => uploads.claim(f, parsed.files[i].name));
+    ok(res, await sendText({ chat, text: textOf(parsed.segments), segments: parsed.segments, attachments, subject: b.subject,
+      effect: b.effectId, replyGuid: b.selectedMessageGuid, replyPart: b.partIndex, tempGuid: b.tempGuid }));
   }));
 
   r.post("/message/react", wrap(async (req, res) => {
@@ -414,7 +459,7 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
     const now = Date.now();
     const info = (m.summary_info ? JSON.parse(m.summary_info) : [{}])[0] ?? {};
     info.editedParts = [...new Set([...(info.editedParts ?? []), part])];
-    db.prepare("UPDATE message SET text = ?, date_edited = ?, summary_info = ?, date_updated = ? WHERE rowid = ?")
+    db.prepare("UPDATE message SET body = NULL, text = ?, date_edited = ?, summary_info = ?, date_updated = ? WHERE rowid = ?")
       .run(req.body.editedMessage ?? "", now, JSON.stringify([info]), now, m.rowid);
     const json = model.messageJson(model.q.msgById.get(m.rowid));
     io.emit("updated-message", json);
@@ -430,7 +475,7 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
     const now = Date.now();
     const info = (m.summary_info ? JSON.parse(m.summary_info) : [{}])[0] ?? {};
     info.retractedParts = [...new Set([...(info.retractedParts ?? []), part])];
-    db.prepare("UPDATE message SET text = '', date_edited = ?, summary_info = ?, date_updated = ? WHERE rowid = ?")
+    db.prepare("UPDATE message SET body = NULL, text = '', date_edited = ?, summary_info = ?, date_updated = ? WHERE rowid = ?")
       .run(now, JSON.stringify([info]), now, m.rowid);
     const json = model.messageJson(model.q.msgById.get(m.rowid));
     io.emit("updated-message", json);
@@ -438,6 +483,11 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
   }));
 
   // ── Attachments ──────────────────────────────────────────────────────────
+  // Staged for /message/multipart, whose parts name it by the path returned here.
+  r.post("/attachment/upload", upload.single("attachment"), (req, res) => {
+    if (!req.file) return fail(res, 400, "No attachment provided!", "Validation Error");
+    ok(res, { path: uploads.stage(req.file.path, req.file.originalname) });
+  });
   r.get("/attachment/count", (req, res) => ok(res, { total: db.prepare("SELECT COUNT(*) n FROM attachment").get().n }));
   r.get("/attachment/:guid", (req, res) => {
     const a = db.prepare("SELECT * FROM attachment WHERE guid = ?").get(req.params.guid);
@@ -606,9 +656,15 @@ export function buildApi({ db, model, engine, files, scheduler, io, fcm, attachm
   return { router: r, sendText };
 }
 
-/** POST /api/v2/facetime/call: ring one address and hand back a join link. */
+/** The /api/v2 routes the app expects of a server that says it's v2. What needs a Mac answers "none here", not an error. */
 export function buildApiV2({ db, model, engine }) {
   const r = express.Router();
+  const noMac = "This server doesn't run on a Mac, so it has none.";
+  r.get("/server/subscription", (req, res) => ok(res, { tier: null, available_tiers: [] }));
+  r.get("/sticker", (req, res) => ok(res, [], { metadata: { count: 0, total: 0, offset: 0, reason: noMac } }));
+  r.get("/genmoji/status", (req, res) => ok(res, { available: false, reason: "device_not_eligible", detail: "Genmoji need Apple Intelligence on a Mac." }));
+  r.get("/genmoji/library", (req, res) => ok(res, [], { metadata: { count: 0, total: 0, offset: 0, reason: noMac } }));
+  // Ring one address and hand back a join link.
   r.post("/facetime/call", async (req, res) => {
     const address = normalizeAddress((req.body.addresses ?? [])[0]);
     if (!address) return fail(res, 400, "No address provided!", "Validation Error");

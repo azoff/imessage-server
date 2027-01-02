@@ -353,14 +353,18 @@ test("tapbacks, edits and unsends", async () => {
   await event({ type: "react", guid: "R-2", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "SENT-1",
     targetPart: 0, reaction: "🔥", enable: true });
   const em = await waitFor((e) => e.name === "new-message" && e.data.guid === "R-2");
-  // the released apps have no verb for these ("Bob null …"): a text, as Apple sends to devices without emoji tapbacks
-  assert.equal(em.data.associatedMessageType, null);
-  assert.equal(em.data.associatedMessageGuid, null);
-  assert.match(em.data.text, /^Reacted 🔥 to “.+”$/);
+  assert.equal(em.data.associatedMessageType, "2006"); // Messages' own id, drawn by the app since 2.2
+  assert.equal(em.data.associatedMessageEmoji, "🔥");
+  assert.equal(em.data.associatedMessageGuid, "p:0/SENT-1");
+  // the desktop apps have no verb for these ("Bob null …"): a text, as Apple sends to devices without emoji tapbacks
+  const old = (await (await fetch(`${base}/api/v1/message/R-2?guid=${PW}`, { headers: { "X-Compatibility-Heic": "1" } })).json()).data;
+  assert.equal(old.associatedMessageType, null);
+  assert.equal(old.associatedMessageGuid, null);
+  assert.match(old.text, /^Reacted 🔥 to “.+”$/);
   await event({ type: "react", guid: "R-3", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "SENT-1",
     targetPart: 0, reaction: "🔥", enable: false });
   const gone = await waitFor((e) => e.name === "new-message" && e.data.guid === "R-3");
-  assert.match(gone.data.text, /^Removed a 🔥 from “.+”$/);
+  assert.equal(gone.data.associatedMessageType, "3006");
 
   await event({ type: "edit", guid: "E-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: "IN-1",
     part: 0, text: "hi there (edited)" });
@@ -795,6 +799,131 @@ test("a notice arrives as an incoming message in a local chat that can't be sent
   assert.equal(chat.displayName, "Server notices");
   const sent = await post("/api/v1/message/text", { chatGuid: guid, message: "hi", tempGuid: "t-notice" });
   assert.equal(sent.status, 400);
+});
+
+const DM = `iMessage;-;${BOB}`;
+const upload = (p, field, bytes, name, fields = {}) => {
+  const form = new FormData();
+  form.append(field, new Blob([bytes]), name);
+  for (const [k, v] of Object.entries(fields)) form.append(k, String(v));
+  return fetch(`${base}${p}?guid=${PW}`, { method: "POST", body: form });
+};
+const lastSend = () => engineCalls.findLast((c) => c.path === "/send").body;
+
+test("formatted text and mentions go out as runs and come back as attributedBody", async () => {
+  const text = "1/ Abbalé 🔥";
+  const res = await post("/api/v1/message/multipart", { chatGuid: DM, tempGuid: "temp-f", parts: [
+    { text, mention: null, partIndex: 0, textFormatting: [{ start: 3, length: 6, styles: ["bold", "italic", "nope"] }, { start: 10, length: 2, effect: "shake" }] },
+    { text: "Bob", mention: BOB, partIndex: 0 },
+  ] });
+  assert.equal(res.status, 200);
+  const { data } = await res.json();
+  assert.equal(data.tempGuid, "temp-f");
+  assert.equal(data.text, `${text}Bob`);
+  assert.deepEqual(lastSend().parts, [
+    { part: 0, text: "1/ " }, { part: 0, text: "Abbalé", styles: ["bold", "italic"] }, { part: 0, text: " " },
+    { part: 0, text: "🔥", effect: "shake" }, { part: 0, text: "Bob", mention: BOB }]);
+  const [body] = data.attributedBody;
+  assert.equal(body.string, `${text}Bob`);
+  const at = (i) => body.runs[i];
+  assert.deepEqual(at(1).range, [3, 6]);
+  assert.equal(at(1).attributes.__kIMTextBoldAttributeName, 1);
+  assert.equal(at(1).attributes.__kIMTextItalicAttributeName, 1);
+  assert.deepEqual(at(3).range, [10, 2]);
+  assert.equal(at(3).attributes.__kIMTextEffectAttributeName, 9);
+  assert.equal(at(4).attributes.__kIMMentionConfirmedMention, BOB);
+  assert.ok(body.runs.every((r) => r.attributes.__kIMMessagePartAttributeName === 0));
+  assert.deepEqual((await (await get(`/api/v1/message/${data.guid}`)).json()).data.attributedBody, data.attributedBody);
+
+  // plain text sent this way stays a plain message
+  const plain = (await (await post("/api/v1/message/multipart", { chatGuid: DM, parts: [{ text: "hi", partIndex: 0 }] })).json()).data;
+  assert.equal(plain.attributedBody, null);
+  assert.equal(lastSend().parts, undefined);
+  // an edit replaces the formatting
+  const edited = (await (await post(`/api/v1/message/${data.guid}/edit`, { editedMessage: "plain now", partIndex: 0 })).json()).data;
+  assert.equal(edited.attributedBody, null);
+
+  for (const parts of [undefined, [], [{}], [{ text: "" }], [{ attachment: "../../data/imessage.db" }]]) {
+    assert.equal((await post("/api/v1/message/multipart", { chatGuid: DM, parts })).status, 400);
+  }
+  assert.equal((await post("/api/v1/message/multipart", { chatGuid: "nope", parts: [{ text: "x" }] })).status, 404);
+});
+
+test("inbound formatting reaches the app", async () => {
+  await event({ type: "message", guid: "FMT-1", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "see this",
+    timestamp: Date.now(), attachments: [{ guid: "FMT-A", name: "a.jpg", mime: "image/jpeg", size: 1, path: path.join(tmp, "att", "x") }],
+    parts: [{ part: 0, attachment: 0 }, { part: 1, text: "see ", styles: [] }, { part: 1, text: "this", styles: ["underline"] }] });
+  const { data } = await waitFor((e) => e.name === "new-message" && e.data.guid === "FMT-1");
+  assert.equal(data.text, "see this");
+  const [b] = data.attributedBody;
+  assert.equal(b.string, "\ufffcsee this");
+  assert.equal(b.runs[0].attributes.__kIMFileTransferGUIDAttributeName, "FMT-A");
+  assert.deepEqual(b.runs[2], { range: [5, 4], attributes: { __kIMMessagePartAttributeName: 1, __kIMTextUnderlineAttributeName: 1 } });
+  await event({ type: "message", guid: "FMT-2", sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], text: "plain", timestamp: Date.now(), parts: null });
+  assert.equal((await waitFor((e) => e.name === "new-message" && e.data.guid === "FMT-2")).data.attributedBody, null);
+});
+
+test("several files go out as one message", async () => {
+  const paths = [];
+  for (const [name, bytes] of [["one.jpg", "first"], ["two.mov", "second!"]]) {
+    const r = await upload("/api/v1/attachment/upload", "attachment", bytes, name);
+    assert.equal(r.status, 200);
+    paths.push((await r.json()).data.path);
+  }
+  const parts = paths.map((attachment, partIndex) => ({ partIndex, attachment, name: path.basename(attachment) }));
+  const { data } = await (await post("/api/v1/message/multipart", { chatGuid: DM, tempGuid: "temp-m", parts })).json();
+  assert.deepEqual(data.attachments.map((a) => [a.transferName, a.mimeType, a.totalBytes]), [["one.jpg", "image/jpeg", 5], ["two.mov", "video/quicktime", 7]]);
+  const sent = lastSend();
+  assert.deepEqual(sent.parts, [{ part: 0, attachment: 0 }, { part: 1, attachment: 1 }]);
+  assert.deepEqual(sent.attachments.map((a) => fs.readFileSync(a.path, "utf8")), ["first", "second!"]);
+  // the app matches each sent file to its own by part
+  assert.deepEqual(data.attributedBody[0].runs.map((r) => [r.attributes.__kIMMessagePartAttributeName, r.attributes.__kIMFileTransferGUIDAttributeName]),
+    data.attachments.map((a, i) => [i, a.guid]));
+  assert.equal(await (await get(`/api/v1/attachment/${data.attachments[1].guid}/download`)).text(), "second!");
+  // a staged file goes into one message only
+  assert.equal((await post("/api/v1/message/multipart", { chatGuid: DM, parts })).status, 400);
+});
+
+test("a big file arrives in slices", async () => {
+  const slice = (i, bytes, extra = {}) => upload("/api/v1/message/attachment/chunk", "chunk", bytes, "clip.mp4",
+    { attachmentGuid: "temp-big", chatGuid: DM, name: "clip.mp4", totalChunks: 3, chunkIndex: i, ...extra });
+  const before = engineCalls.filter((c) => c.path === "/send").length;
+  assert.equal((await slice(0, "aaa")).status, 200);
+  assert.equal((await slice(2, "c", { isComplete: true })).status, 400); // 1 is missing
+  assert.equal((await slice(1, "xxx")).status, 200);
+  assert.equal((await slice(1, "bbb")).status, 200); // resent
+  assert.equal((await slice(7, "z")).status, 400);
+  assert.equal(engineCalls.filter((c) => c.path === "/send").length, before);
+  const { data } = await (await slice(2, "c", { isComplete: true })).json();
+  assert.equal(data.tempGuid, "temp-big");
+  assert.equal(data.attachments[0].mimeType, "video/mp4");
+  assert.equal(fs.readFileSync(lastSend().attachments[0].path, "utf8"), "aaabbbc");
+  assert.deepEqual(fs.readdirSync(path.join(tmp, "att", "incoming-uploads")), []); // nothing left behind
+});
+
+test("the app's catch-up asks for receipts, edits and unsends by their own dates", async () => {
+  const t = Date.now() - 1000;
+  const ids = {};
+  for (const k of ["delivered", "edited", "unsent"]) ids[k] = (await (await post("/api/v1/message/text", { chatGuid: DM, message: k })).json()).data.guid;
+  await event({ type: "delivered", guid: ids.delivered, sender: `tel:${BOB}`, participants: [`tel:${BOB}`, `tel:${ME}`], target: ids.delivered, timestamp: Date.now() });
+  await post(`/api/v1/message/${ids.edited}/edit`, { editedMessage: "changed", partIndex: 0 });
+  await post(`/api/v1/message/${ids.unsent}/unsend`, { partIndex: 0 });
+  const ask = async (dateField, after = t) => (await (await post("/api/v1/message/query",
+    { dateField, after, before: Date.now() + 1000, limit: 1000, sort: "ASC" })).json()).data.map((m) => m.guid).filter((g) => Object.values(ids).includes(g));
+  assert.deepEqual(await ask("updated"), [ids.delivered]);
+  assert.deepEqual(await ask("edited"), [ids.edited]);
+  assert.deepEqual(await ask("retracted"), [ids.unsent]);
+  assert.deepEqual(await ask("edited", Date.now() + 500), []);
+  assert.deepEqual(await ask(undefined), Object.values(ids));
+});
+
+test("what needs a Mac says so instead of failing", async () => {
+  const v2 = async (p) => { const r = await get(`/api/v2${p}`); assert.equal(r.status, 200); return r.json(); };
+  assert.equal((await v2("/server/subscription")).data.tier, null);
+  assert.deepEqual((await v2("/sticker?limit=100&offset=0")).data, []);
+  assert.equal((await v2("/genmoji/status")).data.available, false);
+  assert.deepEqual((await v2("/genmoji/library")).data, []);
+  assert.equal((await (await get(`/api/v1/chat/${encodeURIComponent(DM)}/share/contact/status`)).json()).data, false);
 });
 
 test("repeated wrong passwords get rate limited", async () => {
